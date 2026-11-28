@@ -255,6 +255,73 @@ describe('fro-bot workflow — daily report', () => {
   })
 })
 
+describe('fro-bot workflow — pull requests opened by fro-bot', () => {
+  const condition = squash(job.if ?? '')
+
+  it('reviews fro-bot-authored PRs while still skipping forks and [bot] authors', () => {
+    const clause = clauseFor(condition, 'pull_request', 'schedule')
+    expect(clause).not.toContain("!= 'fro-bot'")
+    expect(clause).toContain(`!endsWith(github.event.pull_request.user.login || '', '[bot]')`)
+    expect(condition).toContain('!github.event.pull_request.head.repo.fork')
+  })
+})
+
+describe('fro-bot workflow — agent model tiers', () => {
+  const agent = job.steps.find(step => step.uses?.startsWith('fro-bot/agent@'))
+  const expression = squash(String(agent?.with?.model ?? ''))
+
+  // Each tier is `(github.event_name <op> '<event>' && (vars.<TIER> || vars.FRO_BOT_MODEL))`, joined by `||`
+  // and closed by `|| ''`. Parse the clauses and evaluate them the way GitHub does.
+  const tierPattern = /\(github\.event_name (?<op>==|!=) '(?<event>\w+)' && \(vars\.(?<tier>\w+) \|\| vars\.FRO_BOT_MODEL\)\)/gu
+  const tiers = [...expression.matchAll(tierPattern)].map(match => match.groups as {op: string; event: string; tier: string})
+
+  function resolveModel(event: string, vars: Record<string, string>): string {
+    for (const {op, event: tierEvent, tier} of tiers) {
+      if ((event === tierEvent) === (op === '==')) {
+        const value = vars[tier] ?? ''
+        return value === '' ? (vars.FRO_BOT_MODEL ?? '') : value
+      }
+    }
+    return ''
+  }
+
+  it('is one expression of mutually exclusive tiers, each with its own fallback', () => {
+    expect(expression).toBe(
+      `\${{ ${tiers.map(({op, event, tier}) => `(github.event_name ${op} '${event}' && (vars.${tier} || vars.FRO_BOT_MODEL))`).join(' || ')} || '' }}`,
+    )
+    expect(tiers).toEqual([
+      {op: '==', event: 'pull_request', tier: 'FRO_BOT_MODEL_REVIEW'},
+      {op: '!=', event: 'pull_request', tier: 'FRO_BOT_MODEL_ACT'},
+    ])
+  })
+
+  const all = {FRO_BOT_MODEL_REVIEW: 'review', FRO_BOT_MODEL_ACT: 'act', FRO_BOT_MODEL: 'fallback'}
+
+  it('uses the review tier on pull_request and the act tier everywhere else', () => {
+    expect(resolveModel('pull_request', all)).toBe('review')
+    for (const event of ['schedule', 'workflow_dispatch', 'issues', 'issue_comment', 'pull_request_review_comment']) {
+      expect(resolveModel(event, all), event).toBe('act')
+    }
+  })
+
+  it('falls back to FRO_BOT_MODEL inside each tier, never to the other tier', () => {
+    expect(resolveModel('pull_request', {FRO_BOT_MODEL_ACT: 'act', FRO_BOT_MODEL: 'fallback'})).toBe('fallback')
+    expect(resolveModel('workflow_dispatch', {FRO_BOT_MODEL_REVIEW: 'review', FRO_BOT_MODEL: 'fallback'})).toBe('fallback')
+  })
+
+  it('yields an empty model, not another tier, when nothing is set', () => {
+    expect(resolveModel('pull_request', {FRO_BOT_MODEL_ACT: 'act'})).toBe('')
+    expect(resolveModel('schedule', {FRO_BOT_MODEL_REVIEW: 'review'})).toBe('')
+  })
+})
+
+describe('fro-bot workflow — repository skills', () => {
+  it('loads the repository skills on the agent step', () => {
+    const agent = job.steps.find(step => step.uses?.startsWith('fro-bot/agent@'))
+    expect(agent?.with?.['repo-skills']).toBe('true')
+  })
+})
+
 describe('fro-bot workflow — PR review leaves the gates to CI', () => {
   // A review that runs the build, typecheck, lint and test gates spends its run on work dedicated CI jobs already do.
   const review = squash(workflow.env.PR_REVIEW_PROMPT ?? '')
