@@ -327,8 +327,7 @@ jobs:
         ) ||
         (
           github.event_name == 'pull_request' &&
-          !endsWith(github.event.pull_request.user.login || '', '[bot]') &&
-          (github.event.pull_request.user.login || '') != 'fro-bot'
+          !endsWith(github.event.pull_request.user.login || '', '[bot]')
         ) ||
         github.event_name == 'schedule' ||
         github.event_name == 'workflow_dispatch' ||
@@ -398,7 +397,7 @@ jobs:
 
       - name: Run Fro Bot
         id: fro-bot-agent
-        uses: fro-bot/agent@61388f23e4c0bd864b5f6dc05f460597c83a8093 # v0.150.0
+        uses: fro-bot/agent@1a2469535ec110391707ad664774b85b6cc7b0bb # v0.157.1
         env:
           OPENCODE_PROMPT_ARTIFACT: 'true'
           TASK_PROMPT: >-
@@ -423,6 +422,15 @@ jobs:
             && 'branch-pr' || 'auto'
             }}
           auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
-          model: ${{ vars.FRO_BOT_MODEL }}
+          # One tier per run: the conditions are mutually exclusive and each falls back to
+          # FRO_BOT_MODEL inside its own branch, so an unset tier never hands off to another.
+          model: >-
+            ${{
+              (github.event_name == 'pull_request' && (vars.FRO_BOT_MODEL_REVIEW || vars.FRO_BOT_MODEL))
+              || (github.event_name != 'pull_request' && (vars.FRO_BOT_MODEL_ACT || vars.FRO_BOT_MODEL))
+              || ''
+            }}
           opencode-config: ${{ secrets.OPENCODE_CONFIG }}
+          # The action loads .agents/skills from the default branch, only on its trusted triggers.
+          repo-skills: 'true'
           prompt: ${{ env.TASK_PROMPT }}
