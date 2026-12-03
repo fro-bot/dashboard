@@ -99,12 +99,12 @@ has nothing to log out).
 ## Cross-repo sequencing
 
 The dashboard half ships independently — redirecting to the gateway login is
-exactly the documented operator workaround, made automatic. The round-trip that
-lands the operator back on their EXACT prior page is a separate gateway change
-(honoring `return_to` in the callback; fro-bot/agent#973, still open). The dashboard
-emits `return_to` forward-compatibly, so no dashboard change is needed when that
-ships — unless richer return-to-page support is wanted, which would require widening
-the gateway allowlist AND emitting the actual path instead of the fixed `/operator`.
+exactly the documented operator workaround, made automatic. The gateway callback
+honors `return_to` (fro-bot/agent#973, closed): it re-validates the path captured at
+flow start against the same exact allowlist and redirects there, falling back to the
+default landing path when none is usable. The dashboard emits the fixed `/operator`
+value, so landing the operator on their EXACT prior page would require widening the
+gateway allowlist AND emitting the actual path instead of the fixed `/operator`.
 
 ## See also
 

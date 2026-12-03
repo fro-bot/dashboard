@@ -28,7 +28,9 @@ related_components:
 ## Context
 
 The dashboard root is now the operator surface. `/` renders the operator React
-shell, and `/operator` is only a compatibility entrypoint that redirects to `/`.
+shell, and `/operator` is only a compatibility entrypoint. The server redirects it to
+the wiki deep-link target remembered across login (`consumeReturnCookie`), or to `/`
+when none is set.
 The monitoring frontend is not a fallback surface, and the dashboard still must
 not proxy Gateway operator data routes.
 
@@ -46,7 +48,8 @@ operator UI flag. It should redirect before any flag-gated legacy route can run:
 
 ```ts
 app.get('/', serveStatic({root: './web/dist', path: 'index.html'}))
-app.get('/operator', c => c.redirect('/', 302))
+app.get('/operator', c => c.redirect(consumeReturnCookie(c) ?? '/', 302))
+app.get('/operator/', c => c.redirect(consumeReturnCookie(c) ?? '/', 302))
 ```
 
 Gateway operator data routes stay absent from the dashboard app. Tests should keep
@@ -70,20 +73,23 @@ Keep non-ready states supported as explicit props for tests.
 ### Serve only the runtime JS assets that root needs
 
 The root shell imports the existing plain browser modules from `/static/*`, so the
-two runtime JS files must be public even when the old `operatorUiEnabled` route is
-off:
+four runtime JS files (`operator-stream.js`, `operator-launch.js`,
+`operator-run-index.js`, `operator-time.js`) must be public even when the old
+`operatorUiEnabled` route is off:
 
 ```ts
 const rewriteRequestPath = (path: string) => path.replace(/^\/static/, '')
 
 app.use('/static/operator-stream.js', serveStatic({root: './public', rewriteRequestPath}))
 app.use('/static/operator-launch.js', serveStatic({root: './public', rewriteRequestPath}))
+app.use('/static/operator-run-index.js', serveStatic({root: './public', rewriteRequestPath}))
+app.use('/static/operator-time.js', serveStatic({root: './public', rewriteRequestPath}))
 ```
 
-The auth allowlist must include those two exact paths. See `src/server.ts` for the
+The auth allowlist must include those four exact paths. See `src/server.ts` for the
 complete `isPublicPath` list; do not replace it with this focused snippet.
 
-Keep the broader `/static/*` catch-all flag-gated. Root needs exactly the two JS
+Keep the broader `/static/*` catch-all flag-gated. Root needs exactly these four JS
 modules; it does not need to revive the old SSR asset surface.
 
 ### Let React own the runtime lifecycle
@@ -192,7 +198,8 @@ Regression coverage should include:
 - `/static/operator-stream.js?manual=1` and `/static/operator-launch.js?manual=1`
   return 200 when `operatorUiEnabled` is false.
 - `operator-launch.js` imports stream through a specifier ending in `?manual=1`.
-- `/operator` redirects to `/` flag-independently.
+- `/operator` and `/operator/` redirect to the consumed return-cookie target, or to `/`
+  when none, flag-independently.
 - Dashboard-owned `/operator/*` data routes remain 404.
 
 Browser verification should use the no-watch loopback server recipe. Expected

@@ -106,13 +106,14 @@ triggers and the conditional is a no-op today. Scope it anyway: it keeps the
 guarantee in this workflow instead of depending on an upstream event-type switch
 that can change, and it states the intent for the next reader.
 
-This workflow now carries **two** conditionals keyed on the same event
-classification — `output-mode` here and `persist-credentials` on the checkout
-step (see the secondary finding below). They are coupled, and not obviously so:
-`branch-pr` delivery pushes with the credential that `persist-credentials`
-controls. Setting `persist-credentials: false` unconditionally looks like a
-straightforward hardening win and silently breaks delivery, reintroducing exactly
-the failure this document exists to describe. Change one, re-read the other.
+`output-mode` is the only setting in this workflow keyed on the event
+classification. The checkout sets `persist-credentials: false` for every trigger,
+and with `isolate-agent: 'true'` on the agent step, `branch-pr` delivery pushes
+through the Action's `gh`-backed credential helper instead of a persisted checkout
+credential (see the secondary finding below). Without `isolate-agent`, `branch-pr`
+delivery pushes with the persisted checkout credential, so a blanket
+`persist-credentials: false` silently breaks delivery, reintroducing exactly the
+failure this document exists to describe.
 
 ## Why This Matters
 
@@ -246,33 +247,27 @@ git config --get-regexp '^http\..*\.extraheader$'           # prints the credent
 The assertion reads clean while the credential still resolves. Fail-closed by
 design, fail-open in practice.
 
-**The fix.** Scope `persist-credentials` on the checkout step to match the
-agent's own credential classification —
-`.github/workflows/fro-bot.yaml`, merged as `db99162` (#416):
+**The fix.** Set `persist-credentials: false` on the checkout step for every
+trigger and run the agent with `isolate-agent: 'true'` —
+`.github/workflows/fro-bot.yaml`, `Checkout repository` and `Run Fro Bot` steps:
 
 ```yaml
-          # Review-path triggers withhold credentials from the agent; don't leave one in the workspace.
-          # Schedule/dispatch keep it because branch-pr delivery pushes with it.
-          persist-credentials: >-
-            ${{
-            !contains(fromJSON('["pull_request", "issue_comment", "issues"]'), github.event_name)
-            }}
+          # The agent never gets the checkout credential; with isolate-agent it pushes through the
+          # Action's gh-backed credential helper.
+          persist-credentials: false
 ```
 
-Verified against live runs on both branches, timing taken from the `Checkout
-repository` step:
+`isolate-agent` refuses a checkout that persisted a credential, so the setting is
+enforced, not conventional. `branch-pr` delivery on `schedule` and
+`workflow_dispatch` authenticates through the Action's credential helper, not the
+checkout.
 
-| Trigger | `persist-credentials` | Credential during agent run |
-| --- | --- | --- |
-| `pull_request` | `false` | written, removed 1.8s later — gone 33s before the agent starts |
-| `workflow_dispatch` | `true` | present throughout; `git push --dry-run` authenticates |
-
-The dispatch half matters as much as the review half. On the run that produced
-#414 the model pushed with plain `git push -u origin <branch>` and no
-`gh auth setup-git` anywhere in the log — the persisted checkout credential is
-what `branch-pr` delivery authenticates with. **Blanket
-`persist-credentials: false` breaks delivery**, leaving `gh pr create` with no
-branch to open against.
+The `isolate-agent` qualifier matters. Without it, the persisted checkout
+credential is what `branch-pr` delivery authenticates with: on the run that
+produced #414 the model pushed with plain `git push -u origin <branch>` and no
+`gh auth setup-git` anywhere in the log. There, a blanket
+`persist-credentials: false` broke delivery, leaving `gh pr create` with no branch
+to open against. With `isolate-agent` on, it does not.
 
 **What remains true from the original claim.** No tool allowlist or permission
 gate is keyed on the resolved *output mode* — references to `resolvedOutputMode`
@@ -282,9 +277,7 @@ capability boundary is the credential, which is why the credential is where the
 fix belongs.
 
 Filed upstream as `fro-bot/agent#1517`, since fixing the preflight covers every
-consumer. The caller-side conditional works but requires each workflow to
-hand-maintain a copy of the trigger classification, and drift there fails
-silently in the unsafe direction.
+consumer.
 
 ## Residual: the scheduled-run token is readable by the model
 
@@ -295,7 +288,7 @@ Current workflow, `.github/workflows/fro-bot.yaml`:
 - `:401` pins `fro-bot/agent@e6386cadf0854fa6ff9bf91f8e52252813264959` (v0.147.2).
 - `:412` sets `isolate-agent: 'true'`.
 - `:415` passes `github-token: ${{ secrets.FRO_BOT_PAT }}`.
-- `:382` sets `persist-credentials: false` on the checkout for every trigger; `isolate-agent` refuses a checkout that persisted one. The conditional in "The fix" above is the form that predates isolation; delivery now goes through the Action's `gh`-backed credential helper (`:380-381`).
+- The `Checkout repository` step sets `persist-credentials: false` for every trigger; `isolate-agent` refuses a checkout that persisted one. Delivery goes through the Action's `gh`-backed credential helper.
 
 What `isolate-agent` withholds at that pin, and what it does not:
 
@@ -337,8 +330,8 @@ Either one changes how scheduled runs deliver, so the choice needs a verified `w
   `actions/checkout` v6's `includeIf` layout. Fixed by PR #1597, first released in
   v0.111.0; detection is now include-aware
   (`git config --includes --name-only --get-regexp '^http\.(.*\.)?extraheader$'`).
-  Revisited 2026-09-20: **keep the local conditional.** The fix makes the preflight
-  detect a persisted credential, not tolerate one, and v0.111.0 is a breaking change
-  where withheld runs reject effective credentials from any scope and deny when
-  verification cannot complete. Without the conditional those runs would now fail
-  closed. Upstream guidance still says to set `persist-credentials: false`.
+  The fix makes the preflight detect a persisted credential, not tolerate one, and
+  withheld runs reject effective credentials from any scope and deny when
+  verification cannot complete. The checkout sets `persist-credentials: false` for
+  every trigger, so the preflight has nothing to detect. Upstream guidance says to
+  set `persist-credentials: false`.
