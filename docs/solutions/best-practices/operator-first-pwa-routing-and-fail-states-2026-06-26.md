@@ -195,8 +195,9 @@ Regression coverage should include:
 
 - `App` renders the ready operator runtime shell by default.
 - `ReloadPrompt` calls `updateServiceWorker(true)` on Refresh.
-- `/static/operator-stream.js?manual=1` and `/static/operator-launch.js?manual=1`
-  return 200 when `operatorUiEnabled` is false.
+- `/static/operator-stream.js?manual=1`, `/static/operator-launch.js?manual=1`,
+  `/static/operator-run-index.js?manual=1` and the queryless
+  `/static/operator-time.js` dependency return 200 when `operatorUiEnabled` is false.
 - `operator-launch.js` imports stream through a specifier ending in `?manual=1`.
 - `/operator` and `/operator/` redirect to the consumed return-cookie target, or to `/`
   when none, flag-independently.
@@ -207,10 +208,13 @@ checks:
 
 - `/` renders `Fro Bot Operator`, `Operator`, the launch form, repo picker, and run
   status region.
-- Static runtime requests are exactly the manual module paths and return 200.
+- Static runtime requests are the three `?manual=1` entry modules
+  (`/static/operator-stream.js`, `/static/operator-launch.js`,
+  `/static/operator-run-index.js`) and the queryless `/static/operator-time.js`
+  dependency, and all four return 200.
 - after the service worker activates, reloading the page produces a non-null
   `navigator.serviceWorker.controller`.
-- `/operator` resolves to `/` online and offline.
+- `/operator` resolves to `/` offline, and online unless a wiki return cookie is set.
 - Offline reload still serves the operator shell and does not queue actions.
 - Console has no CSP, dynamic-import, service-worker, or runtime bootstrap errors.
 

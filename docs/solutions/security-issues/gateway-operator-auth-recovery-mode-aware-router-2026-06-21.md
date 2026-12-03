@@ -101,10 +101,18 @@ has nothing to log out).
 The dashboard half ships independently — redirecting to the gateway login is
 exactly the documented operator workaround, made automatic. The gateway callback
 honors `return_to` (fro-bot/agent#973, closed): it re-validates the path captured at
-flow start against the same exact allowlist and redirects there, falling back to the
-default landing path when none is usable. The dashboard emits the fixed `/operator`
-value, so landing the operator on their EXACT prior page would require widening the
-gateway allowlist AND emitting the actual path instead of the fixed `/operator`.
+flow start against the same exact allowlist and redirects there. When none is usable
+it redirects to the default landing path (the first allowlist entry), but only after a
+session is minted and only if that entry is a valid configured path; otherwise a
+successful callback returns identity JSON.
+
+The dashboard emits the fixed `/operator` value, and that is enough to restore a wiki
+deep link. Before redirecting to the gateway login, the dashboard stores the validated
+wiki path in the short-lived `wiki_return` cookie. The callback's `/operator`
+navigation reaches the dashboard server, which consumes the cookie
+(`consumeReturnCookie`) and redirects to the original wiki page, so no allowlist
+widening is needed. Allowlist widening applies only to redirects the gateway issues
+directly.
 
 ## See also
 
