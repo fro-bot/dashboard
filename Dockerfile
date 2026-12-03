@@ -44,6 +44,13 @@ FROM node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc
 
 WORKDIR /app
 
+# Debian's security archive ships libzstd1 1.5.7+dfsg-1+deb13u1 (CVE-2026-124851) before the
+# node base tag is rebuilt, and the release gate fails on a fixable HIGH. Upgrade only that
+# package; drop this once the pinned base already carries it. Only this stage ships.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
+    && rm -rf /var/lib/apt/lists/*
+
 # Copy only the production dependency tree. Package manifests and package-manager
 # state never enter the final image.
 COPY --from=prod-deps /app/node_modules/ ./node_modules/
