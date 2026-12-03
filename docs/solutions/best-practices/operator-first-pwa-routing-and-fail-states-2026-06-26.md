@@ -109,8 +109,10 @@ Use computed specifiers inside Vite-processed code. Bare string-literal imports 
 `/static/*` paths can be resolved by Vite at build time instead of left for the
 browser.
 
-Every import in the React-owned path must preserve `?manual=1`. If
-`operator-launch.js` imports stream, route it through a tested seam:
+Every import of the three entry modules in the React-owned path must preserve
+`?manual=1`. `operator-time.js` is not an entry module: the others import it
+queryless, and it has no bootstrap guard to skip. If `operator-launch.js` imports
+stream, route it through a tested seam:
 
 ```js
 export function streamModuleSpecifier() {
@@ -214,7 +216,11 @@ checks:
   dependency, and all four return 200.
 - after the service worker activates, reloading the page produces a non-null
   `navigator.serviceWorker.controller`.
-- `/operator` resolves to `/` offline, and online unless a wiki return cookie is set.
+- A `/operator` or `/operator/` request that reaches the server redirects to the valid
+  `wiki_return` target and clears the cookie, or to `/` when there is none.
+- A `/operator` or `/operator/` navigation the service worker intercepts redirects
+  straight to `/`, online and offline. It never reaches the server, so `wiki_return`
+  is not consumed.
 - Offline reload still serves the operator shell and does not queue actions.
 - Console has no CSP, dynamic-import, service-worker, or runtime bootstrap errors.
 
