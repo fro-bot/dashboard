@@ -6,7 +6,8 @@
  * is the browser SPA bundle and must never import from `src/` (the server) —
  * the Docker builder stage only copies `web/` into the image, so a `src/`
  * import fails to resolve at build time. Keep this in sync with the server
- * copy in `src/gateway/operator-client.ts` if the validation rules change.
+ * copy in `src/gateway/operator-client.ts` if the validation rules change;
+ * `test/validate-dynamic-id-parity.test.ts` fails when the copies disagree.
  */
 export function validateDynamicId(id: string): boolean {
   if (id.trim() === '') return false
