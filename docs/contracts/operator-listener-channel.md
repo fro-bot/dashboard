@@ -114,7 +114,10 @@ If `dedupeKey` is present, `(source, dedupeKey)` is unique. A second POST with
 the same pair **updates the existing message in place** (title/body/severity/
 links/createdAt refreshed, `id` preserved) and resets it to unread. This keeps a
 recurring producer — e.g. a Daily Maintenance Report keyed on the run date —
-from stacking duplicates. Without a `dedupeKey`, every POST is a new message.
+from stacking duplicates. Without a `dedupeKey`, every POST is a new message, so a
+signed request replayed inside the ±300 s signature window is stored again. This is
+an accepted risk (the impact is a duplicate message); producers that need
+idempotency send a `dedupeKey`.
 
 ### Responses
 

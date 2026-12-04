@@ -260,6 +260,9 @@ export declare function fillLabelTemplate(template: string, values: Readonly<Rec
 /** Strip control and bidi characters, then cap with a trailing ellipsis (within the cap). */
 export declare function sanitizeCheckoutText(value: string, cap?: number): string
 
+/** Dynamic path-ID validator; a hand-synced copy of the server's, pinned by test/validate-dynamic-id-parity.test.ts. */
+export declare function validateDynamicId(id: string): boolean
+
 // ---------------------------------------------------------------------------
 // Frame types (mirrors src/gateway/operator-contract/sse-frames.ts shapes)
 // ---------------------------------------------------------------------------

@@ -2640,8 +2640,9 @@ export function buildQuestionClient(opts) {
 
 // ---------------------------------------------------------------------------
 // Dynamic ID validator (mirrors src/gateway/operator-client.ts validateDynamicId
-// and web/src/operator/validate-dynamic-id.ts — kept in sync manually; this file
-// cannot import from src/ or web/ since it ships as a standalone browser bundle)
+// and web/src/operator/validate-dynamic-id.ts — kept in sync by hand and pinned by
+// test/validate-dynamic-id-parity.test.ts; this file cannot import from src/ or web/
+// since it ships as a standalone browser bundle)
 // ---------------------------------------------------------------------------
 
 /**
@@ -2652,8 +2653,10 @@ export function buildQuestionClient(opts) {
  * NUL/CR/LF/control chars, and percent-encoded NUL/CR/LF.
  *
  * Does NOT log the raw ID value — callers must use the error code only.
+ *
+ * Exported only so test/validate-dynamic-id-parity.test.ts can pin it to the server owner.
  */
-function validateDynamicId(id) {
+export function validateDynamicId(id) {
   if (id.trim() === '') return false
   if (id.includes('/') || id.includes('\\')) return false
   if (/%(?:2f|5c)/i.test(id)) return false
