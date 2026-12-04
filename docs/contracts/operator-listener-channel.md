@@ -71,7 +71,6 @@ x-listener-signature = "sha256=" + hex(signature)
   time. Any mismatch is a `401` with no detail.
 - The timestamp must be within **±300 seconds** of server time, else `401`
   (replay window). Producers should send the same timestamp they signed.
-  A replay inside the window is deduplicated; see Idempotency.
 
 ### Request body
 
@@ -105,8 +104,7 @@ Field rules (validated server-side, fail-closed):
   HTML or Markdown.
 - `links[].label` — 1..80 chars. `links[].url` — must be `https://` (other
   schemes rejected).
-- `dedupeKey` — optional, must not start with the reserved prefix `replay:`. See
-  idempotency below.
+- `dedupeKey` — optional. See idempotency below.
 - `createdAt` — ISO-8601 with timezone. Used for display; the server stamps its
   own `receivedAt` for ordering and retention.
 
@@ -116,23 +114,10 @@ If `dedupeKey` is present, `(source, dedupeKey)` is unique. A second POST with
 the same pair **updates the existing message in place** (title/body/severity/
 links/createdAt refreshed, `id` preserved) and resets it to unread. This keeps a
 recurring producer — e.g. a Daily Maintenance Report keyed on the run date —
-from stacking duplicates. Without a `dedupeKey`, the server keys the message on
-the signed request itself (a digest of the timestamp header and raw body). A
-byte-identical replay of a captured request inside the ±300 s window then finds
-that message and leaves it exactly as it is: same `id`, same `receivedAt`, read
-state unchanged, `202`. Unlike a producer-supplied `dedupeKey`, a replay never
-refreshes the message or resets it to unread. A request the producer signs afresh
-(new timestamp or body) is a new message. The derived key is stored and listed as
-`dedupeKey` (prefixed `replay:`); send your own `dedupeKey` to control identity or
-to update a message in place. Two key-less sends of the same body in the same
-second collapse into one message, since the signed bytes are identical.
-
-Replay dedupe within the signature window holds while the derived key is retained.
-The 500-row cap can evict it if more than 500 newer messages arrive within the
-window, and a retry after that is stored again.
-
-`replay:` is a reserved `dedupeKey` prefix. The server derives those keys, so a
-producer-supplied `dedupeKey` that starts with `replay:` is rejected with `400`.
+from stacking duplicates. Without a `dedupeKey`, every POST is a new message, so a
+signed request replayed inside the ±300 s signature window is stored again. This is
+an accepted risk (the impact is a duplicate message); producers that need
+idempotency send a `dedupeKey`.
 
 ### Responses
 

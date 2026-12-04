@@ -48,13 +48,6 @@ const MAX_BODY_BYTES = 8192
 const MAX_LABEL_CHARS = 80
 const MAX_DEDUPE_KEY_CHARS = 128
 
-/**
- * Reserved `dedupeKey` prefix. The server derives `replay:<sha256>` keys for key-less signed
- * requests, sharing the `(source, dedupeKey)` namespace with producer keys, so a producer key
- * may not start with it (or it could overwrite, or pre-empt, a key-less message).
- */
-export const REPLAY_DEDUPE_KEY_PREFIX = 'replay:'
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -125,9 +118,6 @@ export function parseIngestBody(raw: unknown): Result<IngestMessage, Error> {
   let parsedDedupeKey: string | null = null
   if (dedupeKey !== undefined && dedupeKey !== null) {
     if (typeof dedupeKey !== 'string' || dedupeKey.length > MAX_DEDUPE_KEY_CHARS || dedupeKey.length === 0) {
-      return err(new Error('invalid dedupeKey'))
-    }
-    if (dedupeKey.startsWith(REPLAY_DEDUPE_KEY_PREFIX)) {
       return err(new Error('invalid dedupeKey'))
     }
     parsedDedupeKey = dedupeKey

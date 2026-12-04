@@ -11,13 +11,7 @@ import {dirname} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 
 export interface ListenerStore {
-  /** Insert, or upsert in place (and reset to unread) when `(source, dedupeKey)` already exists. */
   insert: (input: IngestMessage) => {id: string; receivedAt: string}
-  /**
-   * Insert, or leave the existing `(source, dedupeKey)` row exactly as it is and return its
-   * stored `id` and `receivedAt`. For replays: read state and ordering must not change.
-   */
-  insertOnce: (input: IngestMessage) => {id: string; receivedAt: string}
   list: (opts: {unreadOnly?: boolean; limit?: number}) => MessagesResponse
   ack: (id: string) => {acked: boolean; readAt: string | null}
   ackAll: () => number
@@ -90,7 +84,7 @@ export function createListenerStore(dbPath: string): ListenerStore {
       WHERE dedupe_key IS NOT NULL
   `)
 
-  const findByDedupeStmt = db.prepare('SELECT id, received_at FROM messages WHERE source = ? AND dedupe_key = ?')
+  const findByDedupeStmt = db.prepare('SELECT id FROM messages WHERE source = ? AND dedupe_key = ?')
   const insertStmt = db.prepare(`
     INSERT INTO messages (id, source, kind, severity, title, body, links, dedupe_key, created_at, received_at, read_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
@@ -153,18 +147,6 @@ export function createListenerStore(dbPath: string): ListenerStore {
     return {id, receivedAt}
   }
 
-  function insertOnce(input: IngestMessage): {id: string; receivedAt: string} {
-    if (input.dedupeKey !== null) {
-      const existing = findByDedupeStmt.get(input.source, input.dedupeKey) as unknown as
-        | {id: string; received_at: string}
-        | undefined
-      if (existing !== undefined) {
-        return {id: existing.id, receivedAt: existing.received_at}
-      }
-    }
-    return insert(input)
-  }
-
   function list(opts: {unreadOnly?: boolean; limit?: number}): MessagesResponse {
     const rawLimit = opts.limit ?? DEFAULT_LIST_LIMIT
     const limit = Math.min(MAX_LIST_LIMIT, Math.max(MIN_LIST_LIMIT, rawLimit))
@@ -209,5 +191,5 @@ export function createListenerStore(dbPath: string): ListenerStore {
     db.close()
   }
 
-  return {insert, insertOnce, list, ack, ackAll, prune, close}
+  return {insert, list, ack, ackAll, prune, close}
 }

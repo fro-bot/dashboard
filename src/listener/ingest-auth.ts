@@ -6,9 +6,8 @@
  */
 import type {Result} from '../result.ts'
 import {Buffer} from 'node:buffer'
-import {createHash, createHmac, timingSafeEqual} from 'node:crypto'
+import {createHmac, timingSafeEqual} from 'node:crypto'
 import {err, ok} from '../result.ts'
-import {REPLAY_DEDUPE_KEY_PREFIX} from './contract.ts'
 
 export interface IngestAuthInput {
   readonly key: string
@@ -65,20 +64,4 @@ export function verifyIngestSignature(input: IngestAuthInput): Result<true, Erro
   }
 
   return ok(true)
-}
-
-/**
- * Derives a `dedupeKey` for a verified request that carried none, so a byte-identical
- * replay inside the signature window upserts the same message instead of inserting a
- * duplicate. The key is a digest of exactly what the HMAC covers (timestamp header
- * string + raw body), so it is the same for a replay however the signature header is
- * cased or padded, and different for any request the producer signs afresh. A digest,
- * never the signature itself: the key is stored and listed, and a signature is a replay
- * credential until its window closes. Call only after `verifyIngestSignature` succeeds.
- *
- * Retention is not a TTL: the row holding the key lives until the store's retention
- * prune (30 days, or 500 newer rows), well past the 300 s window.
- */
-export function deriveReplayDedupeKey(timestampHeader: string, rawBody: string): string {
-  return `${REPLAY_DEDUPE_KEY_PREFIX}${createHash('sha256').update(`${timestampHeader}.${rawBody}`).digest('hex')}`
 }
