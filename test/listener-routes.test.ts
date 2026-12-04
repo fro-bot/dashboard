@@ -5,6 +5,7 @@ import type {ListenerStore} from '../src/listener/store.ts'
 import {Buffer} from 'node:buffer'
 import {createHmac} from 'node:crypto'
 import {beforeEach, describe, expect, it} from 'vitest'
+import {deriveReplayDedupeKey} from '../src/listener/ingest-auth.ts'
 import {createListenerStore} from '../src/listener/store.ts'
 import {buildDashboardApp} from '../src/server.ts'
 import {SessionManager} from '../src/session.ts'
@@ -197,6 +198,64 @@ describe('operator listener channel routes', () => {
 
       expect(second.json.id).not.toBe(first.json.id)
       expect(await messages(app)).toHaveLength(2)
+    })
+
+    it('rejects a producer dedupeKey in the reserved replay: namespace with 400 and stores nothing', async () => {
+      const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+      const reserved = JSON.stringify({...JSON.parse(VALID_BODY), dedupeKey: `replay:${'a'.repeat(64)}`})
+
+      const rejected = await app.request('/api/listener/ingest', {
+        method: 'POST',
+        headers: ingestHeaders(reserved),
+        body: reserved,
+      })
+
+      expect(rejected.status).toBe(400)
+      expect(await rejected.json()).toEqual({error: 'invalid request body'})
+      expect(await messages(app)).toHaveLength(0)
+    })
+
+    it('a producer request reusing a stored derived key is rejected and leaves the key-less message untouched', async () => {
+      const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+      const first = await post(app, VALID_BODY, ingestHeaders(VALID_BODY))
+      await app.request(`/api/listener/messages/${first.json.id}/ack`, {
+        method: 'POST',
+        headers: {cookie: sessionCookieHeader()},
+      })
+      const before = await messages(app)
+      const derivedKey = before[0]?.dedupeKey
+      expect(derivedKey).toMatch(/^replay:/)
+      await sleep(5)
+
+      const hijack = JSON.stringify({...JSON.parse(VALID_BODY), title: 'Overwritten', dedupeKey: derivedKey})
+      const rejected = await app.request('/api/listener/ingest', {
+        method: 'POST',
+        headers: ingestHeaders(hijack),
+        body: hijack,
+      })
+
+      expect(rejected.status).toBe(400)
+      expect(await messages(app)).toEqual(before)
+    })
+
+    it('a producer attempt at the derived key before the key-less delivery does not block it', async () => {
+      const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+      const headers = ingestHeaders(VALID_BODY)
+      const derivedKey = deriveReplayDedupeKey(headers['x-listener-timestamp'] ?? '', VALID_BODY)
+      const squat = JSON.stringify({...JSON.parse(VALID_BODY), dedupeKey: derivedKey})
+
+      const rejected = await app.request('/api/listener/ingest', {
+        method: 'POST',
+        headers: ingestHeaders(squat),
+        body: squat,
+      })
+      const keyless = await post(app, VALID_BODY, headers)
+
+      expect(rejected.status).toBe(400)
+      expect(keyless.status).toBe(202)
+      const stored = await messages(app)
+      expect(stored.map(message => message.id)).toEqual([keyless.json.id])
+      expect(stored[0]?.dedupeKey).toBe(derivedKey)
     })
 
     it('a producer-supplied dedupeKey is stored as sent, not replaced by the derived key', async () => {

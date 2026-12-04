@@ -8,6 +8,7 @@ import type {Result} from '../result.ts'
 import {Buffer} from 'node:buffer'
 import {createHash, createHmac, timingSafeEqual} from 'node:crypto'
 import {err, ok} from '../result.ts'
+import {REPLAY_DEDUPE_KEY_PREFIX} from './contract.ts'
 
 export interface IngestAuthInput {
   readonly key: string
@@ -79,5 +80,5 @@ export function verifyIngestSignature(input: IngestAuthInput): Result<true, Erro
  * prune (30 days, or 500 newer rows), well past the 300 s window.
  */
 export function deriveReplayDedupeKey(timestampHeader: string, rawBody: string): string {
-  return `replay:${createHash('sha256').update(`${timestampHeader}.${rawBody}`).digest('hex')}`
+  return `${REPLAY_DEDUPE_KEY_PREFIX}${createHash('sha256').update(`${timestampHeader}.${rawBody}`).digest('hex')}`
 }

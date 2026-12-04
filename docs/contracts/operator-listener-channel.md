@@ -105,7 +105,8 @@ Field rules (validated server-side, fail-closed):
   HTML or Markdown.
 - `links[].label` — 1..80 chars. `links[].url` — must be `https://` (other
   schemes rejected).
-- `dedupeKey` — optional. See idempotency below.
+- `dedupeKey` — optional, must not start with the reserved prefix `replay:`. See
+  idempotency below.
 - `createdAt` — ISO-8601 with timezone. Used for display; the server stamps its
   own `receivedAt` for ordering and retention.
 
@@ -125,6 +126,13 @@ refreshes the message or resets it to unread. A request the producer signs afres
 `dedupeKey` (prefixed `replay:`); send your own `dedupeKey` to control identity or
 to update a message in place. Two key-less sends of the same body in the same
 second collapse into one message, since the signed bytes are identical.
+
+Replay dedupe within the signature window holds while the derived key is retained.
+The 500-row cap can evict it if more than 500 newer messages arrive within the
+window, and a retry after that is stored again.
+
+`replay:` is a reserved `dedupeKey` prefix. The server derives those keys, so a
+producer-supplied `dedupeKey` that starts with `replay:` is rejected with `400`.
 
 ### Responses
 
