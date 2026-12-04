@@ -9,7 +9,7 @@ import type {ListenerStore} from '../listener/store.ts'
 import {Hono} from 'hono'
 import {readBoundedBody} from '../bounded-body.ts'
 import {parseIngestBody} from '../listener/contract.ts'
-import {verifyIngestSignature} from '../listener/ingest-auth.ts'
+import {deriveReplayDedupeKey, verifyIngestSignature} from '../listener/ingest-auth.ts'
 
 const MAX_INGEST_BODY_BYTES = 16384
 
@@ -33,10 +33,11 @@ export function buildListenerRouter(deps: ListenerRouterDeps): Hono {
     }
     const rawBody = body.text
 
+    const timestampHeader = c.req.header('x-listener-timestamp') ?? null
     const authResult = verifyIngestSignature({
       key: deps.ingestKey,
       rawBody,
-      timestampHeader: c.req.header('x-listener-timestamp') ?? null,
+      timestampHeader,
       signatureHeader: c.req.header('x-listener-signature') ?? null,
       nowSeconds: Math.floor(Date.now() / 1000),
     })
@@ -56,7 +57,15 @@ export function buildListenerRouter(deps: ListenerRouterDeps): Hono {
       return c.json({error: 'invalid request body'}, 400)
     }
 
-    const {id, receivedAt} = deps.store.insert(parseResult.data)
+    // A signature only bounds how long a captured request stays valid. Without a producer
+    // dedupeKey, key the message on the signed request so a replay inside the window is the
+    // existing dedupe upsert (same id) rather than a second row. verifyIngestSignature has
+    // already required a non-null timestamp, so the fallback is unreachable.
+    const message =
+      parseResult.data.dedupeKey === null
+        ? {...parseResult.data, dedupeKey: deriveReplayDedupeKey(timestampHeader ?? '', rawBody)}
+        : parseResult.data
+    const {id, receivedAt} = deps.store.insert(message)
     return c.json({id, receivedAt}, 202)
   })
 

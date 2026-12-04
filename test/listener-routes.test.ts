@@ -49,6 +49,18 @@ function sessionCookieHeader(): string {
   return `session=${sm.sign('octocat')}`
 }
 
+type TestApp = Awaited<ReturnType<typeof buildTestApp>>
+
+async function post(app: TestApp, rawBody: string, headers: Record<string, string>) {
+  const res = await app.request('/api/listener/ingest', {method: 'POST', headers, body: rawBody})
+  return {status: res.status, json: (await res.json()) as {id: string}}
+}
+
+async function messages(app: TestApp) {
+  const res = await app.request('/api/listener/messages', {headers: {cookie: sessionCookieHeader()}})
+  return ((await res.json()) as {messages: {id: string; dedupeKey: string | null}[]}).messages
+}
+
 describe('operator listener channel routes', () => {
   let store: ListenerStore
 
@@ -89,6 +101,66 @@ describe('operator listener channel routes', () => {
     expect(res.status).toBe(401)
     const json = (await res.json()) as {error: string}
     expect(json.error).toBe('unauthorized')
+  })
+
+  describe('replay of a signed request without a dedupeKey', () => {
+    it('a byte-identical replay inside the window is accepted once: same id, one stored message', async () => {
+      const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+      const headers = ingestHeaders(VALID_BODY)
+
+      const first = await post(app, VALID_BODY, headers)
+      const replay = await post(app, VALID_BODY, headers)
+
+      expect(first.status).toBe(202)
+      expect(replay.status).toBe(202)
+      expect(replay.json.id).toBe(first.json.id)
+      expect(await messages(app)).toHaveLength(1)
+    })
+
+    it('a replay with the signature re-cased is still the same request', async () => {
+      const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+      const headers = ingestHeaders(VALID_BODY)
+      const recased = {...headers, 'x-listener-signature': `sha256=${headers['x-listener-signature']?.slice(7).toUpperCase()}`}
+
+      const first = await post(app, VALID_BODY, headers)
+      const replay = await post(app, VALID_BODY, recased)
+
+      expect(replay.status).toBe(202)
+      expect(replay.json.id).toBe(first.json.id)
+      expect(await messages(app)).toHaveLength(1)
+    })
+
+    it('a distinct signed request (new timestamp) is a new message', async () => {
+      const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+      const now = Math.floor(Date.now() / 1000)
+
+      const first = await post(app, VALID_BODY, ingestHeaders(VALID_BODY, INGEST_KEY, now))
+      const second = await post(app, VALID_BODY, ingestHeaders(VALID_BODY, INGEST_KEY, now + 1))
+
+      expect(second.json.id).not.toBe(first.json.id)
+      expect(await messages(app)).toHaveLength(2)
+    })
+
+    it('a distinct signed request (different body, same timestamp) is a new message', async () => {
+      const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+      const now = Math.floor(Date.now() / 1000)
+      const otherBody = VALID_BODY.replace('Autoheal restarted gateway', 'Autoheal restarted proxy')
+
+      const first = await post(app, VALID_BODY, ingestHeaders(VALID_BODY, INGEST_KEY, now))
+      const second = await post(app, otherBody, ingestHeaders(otherBody, INGEST_KEY, now))
+
+      expect(second.json.id).not.toBe(first.json.id)
+      expect(await messages(app)).toHaveLength(2)
+    })
+
+    it('a producer-supplied dedupeKey is stored as sent, not replaced by the derived key', async () => {
+      const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+      const keyed = JSON.stringify({...JSON.parse(VALID_BODY), dedupeKey: 'deploy-health-2026-07-11'})
+
+      await post(app, keyed, ingestHeaders(keyed))
+
+      expect((await messages(app)).map(message => message.dedupeKey)).toEqual(['deploy-health-2026-07-11'])
+    })
   })
 
   it('POST /ingest with bad body → 400', async () => {

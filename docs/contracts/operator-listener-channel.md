@@ -71,6 +71,7 @@ x-listener-signature = "sha256=" + hex(signature)
   time. Any mismatch is a `401` with no detail.
 - The timestamp must be within **±300 seconds** of server time, else `401`
   (replay window). Producers should send the same timestamp they signed.
+  A replay inside the window is deduplicated; see Idempotency.
 
 ### Request body
 
@@ -114,7 +115,14 @@ If `dedupeKey` is present, `(source, dedupeKey)` is unique. A second POST with
 the same pair **updates the existing message in place** (title/body/severity/
 links/createdAt refreshed, `id` preserved) and resets it to unread. This keeps a
 recurring producer — e.g. a Daily Maintenance Report keyed on the run date —
-from stacking duplicates. Without a `dedupeKey`, every POST is a new message.
+from stacking duplicates. Without a `dedupeKey`, the server keys the message on
+the signed request itself (a digest of the timestamp header and raw body), so a
+byte-identical replay of a captured request inside the ±300 s window is the same
+upsert — same `id`, `202`, reset to unread — instead of a duplicate row. A request
+the producer signs afresh (new timestamp or body) is a new message. The derived
+key is stored and listed as `dedupeKey` (prefixed `replay:`); send your own
+`dedupeKey` to control identity. Two key-less sends of the same body in the same
+second collapse into one message, since the signed bytes are identical.
 
 ### Responses
 
