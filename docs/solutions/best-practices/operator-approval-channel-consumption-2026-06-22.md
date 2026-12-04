@@ -240,16 +240,18 @@ Class tokens are hyphenated and written from one map in the run index. The strea
 the runtime mirror it, with parity tests, and a token outside the map never reads back as a
 status.
 
-### A question notification opens the asking run in place
+### A question or approval notification opens the waiting run in place
 
-The push payload carries a `runId` only on a `question`, and only when it matches the strict run
-ID pattern and its route is exactly the run's own. Everything else carries none, so the stored
-notification data stays `{type, route}` plus that one validated ID.
+The push payload carries a `runId` only on a `question` or an `approval`, and only when it matches
+the strict run ID pattern and its route is exactly the run's own. Everything else carries none, so
+the stored notification data stays `{type, route}` plus that one validated ID.
 
-On a tap, the service worker looks only at app windows its worker controls, because the page
-accepts the message only from its controlling worker. It focuses one and posts `OPEN_RUN` with
-the ID. With none, it opens `/#<runId>` in a new window, and the hash restore does the rest. Other
-notification types still focus any app window and post nothing.
+On a tap with a validated `runId`, the service worker looks only at app windows its worker
+controls, because the page accepts the message only from its controlling worker. It focuses one
+and posts `OPEN_RUN` with the ID. With none, it opens `/#<runId>` in a new window, and the hash
+restore does the rest. A tap without a validated `runId` (another notification type, or a question
+or approval whose ID is missing or invalid) looks at all app windows, controlled or not: it focuses
+one and posts nothing, or opens `/` when there is none.
 
 The page checks the message source by identity against its controlling worker and re-checks the
 ID, then asks the operator runtime to jump. The runtime refreshes the list, expands the card

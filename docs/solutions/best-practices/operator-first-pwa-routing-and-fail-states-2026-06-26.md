@@ -28,7 +28,9 @@ related_components:
 ## Context
 
 The dashboard root is now the operator surface. `/` renders the operator React
-shell, and `/operator` is only a compatibility entrypoint that redirects to `/`.
+shell, and `/operator` is only a compatibility entrypoint. The server redirects it to
+the wiki deep-link target remembered across login (`consumeReturnCookie`), or to `/`
+when none is set.
 The monitoring frontend is not a fallback surface, and the dashboard still must
 not proxy Gateway operator data routes.
 
@@ -46,7 +48,8 @@ operator UI flag. It should redirect before any flag-gated legacy route can run:
 
 ```ts
 app.get('/', serveStatic({root: './web/dist', path: 'index.html'}))
-app.get('/operator', c => c.redirect('/', 302))
+app.get('/operator', c => c.redirect(consumeReturnCookie(c) ?? '/', 302))
+app.get('/operator/', c => c.redirect(consumeReturnCookie(c) ?? '/', 302))
 ```
 
 Gateway operator data routes stay absent from the dashboard app. Tests should keep
@@ -70,20 +73,23 @@ Keep non-ready states supported as explicit props for tests.
 ### Serve only the runtime JS assets that root needs
 
 The root shell imports the existing plain browser modules from `/static/*`, so the
-two runtime JS files must be public even when the old `operatorUiEnabled` route is
-off:
+four runtime JS files (`operator-stream.js`, `operator-launch.js`,
+`operator-run-index.js`, `operator-time.js`) must be public even when the old
+`operatorUiEnabled` route is off:
 
 ```ts
 const rewriteRequestPath = (path: string) => path.replace(/^\/static/, '')
 
 app.use('/static/operator-stream.js', serveStatic({root: './public', rewriteRequestPath}))
 app.use('/static/operator-launch.js', serveStatic({root: './public', rewriteRequestPath}))
+app.use('/static/operator-run-index.js', serveStatic({root: './public', rewriteRequestPath}))
+app.use('/static/operator-time.js', serveStatic({root: './public', rewriteRequestPath}))
 ```
 
-The auth allowlist must include those two exact paths. See `src/server.ts` for the
+The auth allowlist must include those four exact paths. See `src/server.ts` for the
 complete `isPublicPath` list; do not replace it with this focused snippet.
 
-Keep the broader `/static/*` catch-all flag-gated. Root needs exactly the two JS
+Keep the broader `/static/*` catch-all flag-gated. Root needs exactly these four JS
 modules; it does not need to revive the old SSR asset surface.
 
 ### Let React own the runtime lifecycle
@@ -103,8 +109,10 @@ Use computed specifiers inside Vite-processed code. Bare string-literal imports 
 `/static/*` paths can be resolved by Vite at build time instead of left for the
 browser.
 
-Every import in the React-owned path must preserve `?manual=1`. If
-`operator-launch.js` imports stream, route it through a tested seam:
+Every import of the three entry modules in the React-owned path must preserve
+`?manual=1`. `operator-time.js` is not an entry module: the others import it
+queryless, and it has no bootstrap guard to skip. If `operator-launch.js` imports
+stream, route it through a tested seam:
 
 ```js
 export function streamModuleSpecifier() {
@@ -189,10 +197,12 @@ Regression coverage should include:
 
 - `App` renders the ready operator runtime shell by default.
 - `ReloadPrompt` calls `updateServiceWorker(true)` on Refresh.
-- `/static/operator-stream.js?manual=1` and `/static/operator-launch.js?manual=1`
-  return 200 when `operatorUiEnabled` is false.
+- `/static/operator-stream.js?manual=1`, `/static/operator-launch.js?manual=1`,
+  `/static/operator-run-index.js?manual=1` and the queryless
+  `/static/operator-time.js` dependency return 200 when `operatorUiEnabled` is false.
 - `operator-launch.js` imports stream through a specifier ending in `?manual=1`.
-- `/operator` redirects to `/` flag-independently.
+- `/operator` and `/operator/` redirect to the consumed return-cookie target, or to `/`
+  when none, flag-independently.
 - Dashboard-owned `/operator/*` data routes remain 404.
 
 Browser verification should use the no-watch loopback server recipe. Expected
@@ -200,10 +210,17 @@ checks:
 
 - `/` renders `Fro Bot Operator`, `Operator`, the launch form, repo picker, and run
   status region.
-- Static runtime requests are exactly the manual module paths and return 200.
+- Static runtime requests are the three `?manual=1` entry modules
+  (`/static/operator-stream.js`, `/static/operator-launch.js`,
+  `/static/operator-run-index.js`) and the queryless `/static/operator-time.js`
+  dependency, and all four return 200.
 - after the service worker activates, reloading the page produces a non-null
   `navigator.serviceWorker.controller`.
-- `/operator` resolves to `/` online and offline.
+- A `/operator` or `/operator/` request that reaches the server redirects to the valid
+  `wiki_return` target and clears the cookie, or to `/` when there is none.
+- A `/operator` or `/operator/` navigation the service worker intercepts redirects
+  straight to `/`, online and offline. It never reaches the server, so `wiki_return`
+  is not consumed.
 - Offline reload still serves the operator shell and does not queue actions.
 - Console has no CSP, dynamic-import, service-worker, or runtime bootstrap errors.
 

@@ -99,12 +99,23 @@ has nothing to log out).
 ## Cross-repo sequencing
 
 The dashboard half ships independently — redirecting to the gateway login is
-exactly the documented operator workaround, made automatic. The round-trip that
-lands the operator back on their EXACT prior page is a separate gateway change
-(honoring `return_to` in the callback; fro-bot/agent#973, still open). The dashboard
-emits `return_to` forward-compatibly, so no dashboard change is needed when that
-ships — unless richer return-to-page support is wanted, which would require widening
-the gateway allowlist AND emitting the actual path instead of the fixed `/operator`.
+exactly the documented operator workaround, made automatic. The gateway callback
+honors `return_to` (fro-bot/agent#973, closed): it re-validates the path captured at
+flow start against the same exact allowlist and redirects there. When none is usable
+it redirects to the default landing path (the first allowlist entry), but only after a
+session is minted and only if that entry is a valid configured path; otherwise a
+successful callback returns identity JSON.
+
+The dashboard emits the fixed `/operator` value, and that is enough to restore a wiki
+deep link. Before redirecting to the gateway login, the dashboard stores the validated
+wiki path in the short-lived `wiki_return` cookie. When the callback's `/operator`
+navigation reaches the dashboard server, the server consumes the cookie
+(`consumeReturnCookie`) and redirects to the original wiki page, so no allowlist
+widening is needed. Allowlist widening applies only to redirects the gateway issues
+directly. A `/operator` or `/operator/` navigation that an active service worker
+intercepts (`web/src/sw.ts`) redirects straight to `/` instead and never reaches the
+server, so it does not consume the cookie. The gateway target stays the fixed
+`/operator`.
 
 ## See also
 
