@@ -116,12 +116,14 @@ the same pair **updates the existing message in place** (title/body/severity/
 links/createdAt refreshed, `id` preserved) and resets it to unread. This keeps a
 recurring producer — e.g. a Daily Maintenance Report keyed on the run date —
 from stacking duplicates. Without a `dedupeKey`, the server keys the message on
-the signed request itself (a digest of the timestamp header and raw body), so a
-byte-identical replay of a captured request inside the ±300 s window is the same
-upsert — same `id`, `202`, reset to unread — instead of a duplicate row. A request
-the producer signs afresh (new timestamp or body) is a new message. The derived
-key is stored and listed as `dedupeKey` (prefixed `replay:`); send your own
-`dedupeKey` to control identity. Two key-less sends of the same body in the same
+the signed request itself (a digest of the timestamp header and raw body). A
+byte-identical replay of a captured request inside the ±300 s window then finds
+that message and leaves it exactly as it is: same `id`, same `receivedAt`, read
+state unchanged, `202`. Unlike a producer-supplied `dedupeKey`, a replay never
+refreshes the message or resets it to unread. A request the producer signs afresh
+(new timestamp or body) is a new message. The derived key is stored and listed as
+`dedupeKey` (prefixed `replay:`); send your own `dedupeKey` to control identity or
+to update a message in place. Two key-less sends of the same body in the same
 second collapse into one message, since the signed bytes are identical.
 
 ### Responses

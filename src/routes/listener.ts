@@ -58,14 +58,14 @@ export function buildListenerRouter(deps: ListenerRouterDeps): Hono {
     }
 
     // A signature only bounds how long a captured request stays valid. Without a producer
-    // dedupeKey, key the message on the signed request so a replay inside the window is the
-    // existing dedupe upsert (same id) rather than a second row. verifyIngestSignature has
-    // already required a non-null timestamp, so the fallback is unreachable.
-    const message =
+    // dedupeKey, key the message on the signed request and insert it once: a replay inside the
+    // window returns the existing id and leaves the stored message (read state, receivedAt)
+    // untouched. A producer-supplied dedupeKey keeps its upsert-and-reset-to-unread semantics.
+    // verifyIngestSignature has already required a non-null timestamp, so the fallback is unreachable.
+    const {id, receivedAt} =
       parseResult.data.dedupeKey === null
-        ? {...parseResult.data, dedupeKey: deriveReplayDedupeKey(timestampHeader ?? '', rawBody)}
-        : parseResult.data
-    const {id, receivedAt} = deps.store.insert(message)
+        ? deps.store.insertOnce({...parseResult.data, dedupeKey: deriveReplayDedupeKey(timestampHeader ?? '', rawBody)})
+        : deps.store.insert(parseResult.data)
     return c.json({id, receivedAt}, 202)
   })
 

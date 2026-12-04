@@ -49,16 +49,19 @@ function sessionCookieHeader(): string {
   return `session=${sm.sign('octocat')}`
 }
 
+const sleep = async (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
 type TestApp = Awaited<ReturnType<typeof buildTestApp>>
 
 async function post(app: TestApp, rawBody: string, headers: Record<string, string>) {
   const res = await app.request('/api/listener/ingest', {method: 'POST', headers, body: rawBody})
-  return {status: res.status, json: (await res.json()) as {id: string}}
+  return {status: res.status, json: (await res.json()) as {id: string; receivedAt: string}}
 }
 
 async function messages(app: TestApp) {
   const res = await app.request('/api/listener/messages', {headers: {cookie: sessionCookieHeader()}})
-  return ((await res.json()) as {messages: {id: string; dedupeKey: string | null}[]}).messages
+  return ((await res.json()) as {messages: {id: string; dedupeKey: string | null; read: boolean; receivedAt: string}[]})
+    .messages
 }
 
 describe('operator listener channel routes', () => {
@@ -115,6 +118,49 @@ describe('operator listener channel routes', () => {
       expect(replay.status).toBe(202)
       expect(replay.json.id).toBe(first.json.id)
       expect(await messages(app)).toHaveLength(1)
+    })
+
+    it('a replay leaves the existing message untouched: read state and receivedAt do not change', async () => {
+      const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+      const headers = ingestHeaders(VALID_BODY)
+
+      const first = await post(app, VALID_BODY, headers)
+      await app.request(`/api/listener/messages/${first.json.id}/ack`, {
+        method: 'POST',
+        headers: {cookie: sessionCookieHeader()},
+      })
+      const before = await messages(app)
+      await sleep(5)
+
+      const replay = await post(app, VALID_BODY, headers)
+
+      expect(replay.status).toBe(202)
+      expect(replay.json.id).toBe(first.json.id)
+      expect(replay.json.receivedAt).toBe(first.json.receivedAt)
+      expect(await messages(app)).toEqual(before)
+      expect(before[0]?.read).toBe(true)
+    })
+
+    it('a producer-supplied dedupeKey resend still updates in place and resets to unread', async () => {
+      const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+      const keyed = JSON.stringify({...JSON.parse(VALID_BODY), dedupeKey: 'deploy-health-2026-07-11'})
+      const headers = ingestHeaders(keyed)
+
+      const first = await post(app, keyed, headers)
+      await app.request(`/api/listener/messages/${first.json.id}/ack`, {
+        method: 'POST',
+        headers: {cookie: sessionCookieHeader()},
+      })
+      const acked = await messages(app)
+      await sleep(5)
+
+      const resend = await post(app, keyed, headers)
+
+      expect(resend.json.id).toBe(first.json.id)
+      const [after] = await messages(app)
+      expect(acked[0]?.read).toBe(true)
+      expect(after?.read).toBe(false)
+      expect(after?.receivedAt).not.toBe(acked[0]?.receivedAt)
     })
 
     it('a replay with the signature re-cased is still the same request', async () => {

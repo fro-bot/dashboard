@@ -52,6 +52,32 @@ describe('listener store', () => {
     expect(messages[0]?.read).toBe(false)
   })
 
+  it('insertOnce: a duplicate (source,dedupeKey) leaves the row untouched and returns the stored id and receivedAt', async () => {
+    const first = store.insertOnce(makeMessage({dedupeKey: 'replay:abc', title: 'First'}))
+    store.ack(first.id)
+    const before = store.list({}).messages[0]
+    await new Promise<void>(resolve => setTimeout(resolve, 5))
+
+    const second = store.insertOnce(makeMessage({dedupeKey: 'replay:abc', title: 'Second'}))
+
+    expect(second).toEqual(first)
+    const {messages} = store.list({})
+    expect(messages).toHaveLength(1)
+    expect(messages[0]).toEqual(before)
+    expect(messages[0]?.read).toBe(true)
+    expect(messages[0]?.title).toBe('First')
+  })
+
+  it('insertOnce: a new key, a new source and a null key each insert a row', () => {
+    store.insertOnce(makeMessage({dedupeKey: 'replay:abc'}))
+    store.insertOnce(makeMessage({dedupeKey: 'replay:def'}))
+    store.insertOnce(makeMessage({source: 'agent', dedupeKey: 'replay:abc'}))
+    store.insertOnce(makeMessage({dedupeKey: null}))
+    store.insertOnce(makeMessage({dedupeKey: null}))
+
+    expect(store.list({limit: 200}).messages).toHaveLength(5)
+  })
+
   it('different dedupeKey or source creates a separate row', () => {
     store.insert(makeMessage({dedupeKey: 'key-a'}))
     store.insert(makeMessage({dedupeKey: 'key-b'}))
