@@ -422,6 +422,7 @@ jobs:
               || ''
             }}
           opencode-config: ${{ secrets.OPENCODE_CONFIG }}
+          systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
           # The action loads .agents/skills from the default branch, only on its trusted triggers.
           repo-skills: 'true'
           prompt: ${{ env.TASK_PROMPT }}
