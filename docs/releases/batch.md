@@ -10,3 +10,7 @@
 - fix(deps): update dependency @octokit/graphql to v9.0.6 (#952) (3f31adda1274)
 - build(docker): drop the zlib1g upgrade layer now that the base ships the fix (#917) (1ef66569e12c)
 - chore(deps): update Node.js to 8307900 (#960) (9d124c28335d)
+- chore(deps): update actions/setup-node digest to 8fccf15 (#964) (cefa109ccf07)
+- fix(docker): upgrade libzstd1 in the runtime stage for CVE-2026-124851 (#967) (3756341b7211)
+- test(operator): pin validateDynamicId copies to the server owner (#976) (01acee1bfedf)
+- chore(dev): update dependency vite to v8.4.1 (#979) (6168beb8583c)
