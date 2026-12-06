@@ -14,6 +14,8 @@ tags: [release, github-actions, approval-gate, hold-label, github-app, publicati
 
 # Gate held releases in front of the existing publisher
 
+> **Superseded in part (2026-12-06).** The hold label, schedule, approval-driven App merge, merger check and failed-batch supersession wait were removed. They locked the owner out of releasing a fix for up to 24 hours. The batched `release/pending` pull request remains; the owner releases by merging it. See the [release runbook](../../runbooks/dashboard-releases.md).
+
 ## Context
 
 Dashboard needed to collect changes into one release while keeping its existing image build, scan, publication, and deploy request. The release gate decides when the App merges the pending PR. The existing publisher still cuts the release.

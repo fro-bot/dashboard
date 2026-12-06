@@ -27,7 +27,7 @@ A later React update exposed the same problem. The Release guard passed, but the
 
 [Release Pending](../../../.github/workflows/release-pending.yaml) runs on pushes to `main` without a path filter. [Batch preparation](../../../scripts/release-batch.ts) uses [`should-release.ts`](../../../scripts/should-release.ts) to classify changes since the last published commit.
 
-The [Release workflow](../../../.github/workflows/release.yaml) filters for `docs/releases/batch.md` because it publishes after the App merges the pending pull request. Its guard checks that merge. It does not classify the files that go into the image. The old test that compared the two filters was removed. Do not add runtime paths to the publisher filter to repair a missing batch entry.
+The [Release workflow](../../../.github/workflows/release.yaml) filters for `docs/releases/batch.md` because it publishes when the pending pull request is merged. Its guard checks that merge. It does not classify the files that go into the image. The old test that compared the two filters was removed. Do not add runtime paths to the publisher filter to repair a missing batch entry.
 
 Compare the classifier with the [Dockerfile](../../../Dockerfile) when build inputs change. Include source and static assets, build configuration, and dependencies that change the installed packages or the browser bundle. The builder installs development dependencies with Bun before it builds `web/dist`. If a dependency can change the bundle, its `devDependencies` label does not make it tooling-only.
 
@@ -35,7 +35,7 @@ The classifier includes unknown or build-affecting development dependencies. It 
 
 ## Why This Matters
 
-A green merge shows that checks passed, not that the image changed. A held batch explains why a change listed in its notes has not shipped. If a runtime change since the last release is missing from those notes, inspect batch preparation and classification.
+A green merge shows that checks passed, not that the image changed. An unmerged batch explains why a change listed in its notes has not shipped. If a runtime change since the last release is missing from those notes, inspect batch preparation and classification.
 
 ## When to Apply
 
@@ -43,7 +43,7 @@ Use this guidance when a Docker build input changes or when a change that affect
 
 ## Verification
 
-If a change is missing from the pending batch, read the Release Pending summary. Run the classifier with the changed paths and the package manifests from before and after that change. If the App merged the batch but publication is missing, follow the [release runbook](../../runbooks/dashboard-releases.md).
+If a change is missing from the pending batch, read the Release Pending summary. Run the classifier with the changed paths and the package manifests from before and after that change. If the batch was merged but publication is missing, follow the [release runbook](../../runbooks/dashboard-releases.md).
 
 ## Related
 

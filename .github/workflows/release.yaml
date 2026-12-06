@@ -57,7 +57,8 @@ jobs:
           changed=$(git diff --no-renames --name-only "${commits[1]}" "$EVENT_SHA") || fail 'Cannot inspect event commit changes.'
           [ "$changed" = 'docs/releases/batch.md' ] || skip 'Event commit is not notes-only.'
 
-          # Association is only a starting point: fetch the actual PR for merged_by.
+          # Association is only a starting point: fetch the actual PR. Anyone who can merge to
+          # main may merge the release/pending PR; merging it is the decision to release.
           associations=$(gh api --paginate --slurp "repos/$REPOSITORY/commits/$EVENT_SHA/pulls?per_page=100") || fail 'PR association API failed; rerun the guard.'
           count=$(jq -er 'if type == "array" and all(.[]; type == "array") then [ .[][] ] | length else error("invalid association response") end' <<< "$associations") || fail 'Invalid PR association response.'
           [ "$count" -ne 0 ] || skip '::warning::No PR association yet; release skipped. Investigate and rerun the guard if appropriate.'
@@ -70,7 +71,7 @@ jobs:
             .number == $number and .state == "closed" and .merged == true and .merge_commit_sha == $sha
             and .head.ref == "release/pending" and .head.repo.full_name == $repo
             and .base.ref == "main" and .base.repo.full_name == $repo
-            and (.user | app) and (.merged_by | app)
+            and (.user | app)
           ' <<< "$pr" >/dev/null; then
             echo 'Verified release batch squash.'
             echo 'should-release=true' >> "$GITHUB_OUTPUT"

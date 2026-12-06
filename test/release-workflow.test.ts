@@ -13,8 +13,6 @@ import process from 'node:process'
 import {describe, expect, it} from 'vitest'
 import {parse} from 'yaml'
 
-import {publicationSteps} from '../scripts/release-pending.ts'
-
 interface Step {
   readonly name?: string
   readonly if?: string
@@ -175,12 +173,13 @@ describe('release workflow — batch push guard', () => {
       }
       const qualified = run()
       expect(qualified).toMatchObject({status: 0, output: 'should-release=true\n'})
-      writeFileSync(join(dir, 'detail.json'), JSON.stringify({...pr, merged_by: {...bot, id: 1}}))
-      const wrongMerger = run()
-      expect(wrongMerger).toMatchObject({status: 0, output: 'should-release=false\n'})
+      // Whoever merges the release PR releases it; the merger is not checked.
+      const owner = {login: 'marcusrbrown', id: 831617, type: 'User'}
+      writeFileSync(join(dir, 'detail.json'), JSON.stringify({...pr, merged_by: owner}))
+      expect(run()).toMatchObject({status: 0, output: 'should-release=true\n'})
       writeFileSync(join(dir, 'detail.json'), JSON.stringify({...pr, user: {...bot, id: 1}}))
       expect(run()).toMatchObject({status: 0, output: 'should-release=false\n'})
-      writeFileSync(join(dir, 'detail.json'), JSON.stringify({...pr, merged_by: {...bot, id: null}}))
+      writeFileSync(join(dir, 'detail.json'), JSON.stringify({...pr, merged: false}))
       expect(run()).toMatchObject({status: 0, output: 'should-release=false\n'})
       writeFileSync(join(dir, 'detail.json'), JSON.stringify({...pr, merge_commit_sha: '0'.repeat(40)}))
       expect(run()).toMatchObject({status: 0, output: 'should-release=false\n'})
@@ -200,22 +199,5 @@ describe('release workflow — batch push guard', () => {
     } finally {
       rmSync(dir, {recursive: true, force: true})
     }
-  })
-})
-
-describe('release workflow — failed batch supersession evidence', () => {
-  it('runs every publication step that release-pending checks after the Trivy gate and token mint', () => {
-    const names = (workflow.jobs.release?.steps ?? []).map(step => step.name)
-    const gate = names.indexOf('🚦 Enforce fixed HIGH/CRITICAL vulnerabilities')
-    const mint = names.indexOf('🤖 Get App token for publication')
-    const positions = publicationSteps.map(name => names.indexOf(name))
-    expect(gate).toBeGreaterThan(-1)
-    expect(mint).toBeGreaterThan(gate)
-    expect(positions.every(position => position > mint)).toBe(true)
-    expect(positions).toEqual([...positions].sort((a, b) => a - b))
-    expect(publicationSteps.map(name => names.filter(candidate => candidate === name).length)).toEqual(publicationSteps.map(() => 1))
-    const publishing = (workflow.jobs.release?.steps ?? []).filter(step => step.if !== 'failure()' &&
-      /git\/refs|gh release (?:create|edit)|imagetools create/u.test(step.run ?? ''))
-    expect(publishing.map(step => step.name)).toEqual(publicationSteps)
   })
 })
