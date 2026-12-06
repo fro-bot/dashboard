@@ -48,6 +48,71 @@ export function mergeArguments(repo: string, number: number, sha: string): strin
   return ['api', '--method', 'PUT', `repos/${repo}/pulls/${number}/merge`, '-f', 'merge_method=squash', '-f', `sha=${sha}`]
 }
 
+const objectId = /^[0-9a-f]{40}$/
+
+interface WorkflowRun {id: number; path: string; head_sha: string; event: string; head_branch: string; status: string; conclusion: string | null; run_attempt: number; created_at?: string}
+interface WorkflowJob {run_id: number; name: string; run_attempt: number; conclusion: string | null; steps?: {name: string; conclusion: string | null}[]}
+interface FailedBatchEvidence {runs: WorkflowRun[]; jobs: WorkflowJob[]; tagCommits: string[]; releases: {tag_name: string; target_commitish: string; body: string | null}[]}
+
+// Steps in release.yaml that create a tag, a release-unique or latest image tag, or a GitHub Release.
+export const publicationSteps = ['🏷️ Create release tag', '📦 Promote release-unique image tags', '🚀 Create GitHub Release', '🏷️ Promote latest image tag']
+
+// GitHub refuses to re-run a workflow run more than 30 days after it was created. One day of margin.
+export const rerunWindowMs = 31 * 24 * 60 * 60 * 1000
+// A squash with no Release run at all must be old enough that a late-created run is not still coming.
+export const missingRunGraceMs = 24 * 60 * 60 * 1000
+
+function refersTo(sha: string, evidence: FailedBatchEvidence): boolean {
+  return evidence.tagCommits.includes(sha) || evidence.releases.some(release => release.target_commitish === sha ||
+    (release.body ?? '').split(/\r?\n/).some(line => line.trim() === `Source: ${sha}`))
+}
+
+/**
+ * True only when the one Release run for this squash failed in every attempt before any
+ * publication step ran, and no tag or GitHub Release refers to the squash. Anything else,
+ * including a run that is still going or an unrecognized shape, keeps the batch unsettled.
+ */
+export function failedBeforePublication(sha: string, evidence: FailedBatchEvidence): boolean {
+  if (!objectId.test(sha) || evidence.runs.length !== 1) return false
+  const run = evidence.runs[0]
+  if (run === undefined || !Number.isSafeInteger(run.id) || run.path !== '.github/workflows/release.yaml' || run.head_sha !== sha ||
+    run.event !== 'push' || run.head_branch !== 'main' || run.status !== 'completed' || run.conclusion !== 'failure' ||
+    !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) return false
+  if (evidence.jobs.some(job => job.run_id !== run.id)) return false
+  for (let attempt = 1; attempt <= run.run_attempt; attempt++) {
+    const jobs = evidence.jobs.filter(job => job.name === 'Release' && job.run_attempt === attempt)
+    const job = jobs[0]
+    if (jobs.length !== 1 || job === undefined || job.conclusion !== 'failure' || !Array.isArray(job.steps)) return false
+    for (const name of publicationSteps) {
+      const steps = job.steps.filter(step => step.name === name)
+      if (steps.length !== 1 || steps[0]?.conclusion !== 'skipped') return false
+    }
+  }
+  if (evidence.jobs.some(job => job.name === 'Release' && (job.run_attempt < 1 || job.run_attempt > run.run_attempt))) return false
+  return !refersTo(sha, evidence)
+}
+
+/**
+ * Whether a failed batch is permanently superseded. Evidence that the batch has not published
+ * is not enough: its Release run must also be unable to publish later. That holds only when
+ * the run no longer exists (deleted, or never created) or is past GitHub's re-run window. Both
+ * are facts outside the run's own workflow file, so they also cover runs of an older release.yaml.
+ * - final: nothing refers to the squash and no Release run for it can ever publish.
+ * - rerunnable: the run failed before publication, but someone can still re-run it.
+ * - unsettled: anything else.
+ */
+export function supersessionState(sha: string, mergedAt: string, evidence: FailedBatchEvidence, now: number): 'final' | 'rerunnable' | 'unsettled' {
+  if (!objectId.test(sha) || !Number.isFinite(now) || refersTo(sha, evidence)) return 'unsettled'
+  if (evidence.runs.length === 0) {
+    const merged = Date.parse(mergedAt)
+    return evidence.jobs.length === 0 && Number.isFinite(merged) && now - merged > missingRunGraceMs ? 'final' : 'unsettled'
+  }
+  if (!failedBeforePublication(sha, evidence)) return 'unsettled'
+  const created = Date.parse(evidence.runs[0]?.created_at ?? '')
+  if (!Number.isFinite(created)) return 'unsettled'
+  return now - created > rerunWindowMs ? 'final' : 'rerunnable'
+}
+
 interface Pull {
   number: number
   state: string
@@ -63,7 +128,6 @@ interface Pull {
   labels: {name: string}[]
 }
 type Runner = (command: string, args: string[], write?: boolean) => string
-const objectId = /^[0-9a-f]{40}$/
 
 // The caller supplies only environment from a trusted main workflow and a local, full checkout.
 export function runPending(mode: 'prepare' | 'review' | 'schedule', env: NodeJS.ProcessEnv, run: Runner, render = renderReleaseBatch, write = (text: string) => {
@@ -108,7 +172,7 @@ export function runPending(mode: 'prepare' | 'review' | 'schedule', env: NodeJS.
     }
     if (row === merged[0]) newestHuman = true
   }
-  const previousUnheld = !newestHuman && previous !== undefined && !previous.labels.some(label => label.name === 'release-hold')
+  const previousUnheldBefore = !newestHuman && previous !== undefined && !previous.labels.some(label => label.name === 'release-hold')
 
   if (mode === 'schedule') {
     if (env.GITHUB_EVENT_NAME !== 'schedule' || env.GITHUB_RUN_ATTEMPT !== '1' || !/^\d+$/.test(env.GITHUB_RUN_ID ?? '')) return 'Not a first scheduled attempt.'
@@ -125,7 +189,40 @@ export function runPending(mode: 'prepare' | 'review' | 'schedule', env: NodeJS.
   if (typeof release.tag_name !== 'string' || typeof release.body !== 'string' || !/^\d{4}\.(?:0[1-9]|1[0-2])\.(?:0|[1-9]\d*)$/.test(release.tag_name)) throw new Error('Invalid latest release')
   const tagSha = run('git', ['rev-parse', `refs/tags/${release.tag_name}^{commit}`]).trim()
   const {source, digest} = baselineFromRelease(release, tagSha)
-  if (previous && previous.merge_commit_sha !== source) return 'Previous batch publication has not settled; no action taken.'
+  if (previous && previous.merge_commit_sha !== source) {
+    const failed = previous.merge_commit_sha ?? ''
+    const unsettled = 'Previous batch publication has not settled; no action taken.'
+    const runs = api(`actions/workflows/release.yaml/runs?head_sha=${failed}&per_page=100`) as {total_count?: number; workflow_runs?: WorkflowRun[]}
+    if (!Array.isArray(runs.workflow_runs) || runs.total_count !== runs.workflow_runs.length) throw new Error('Invalid Release run response')
+    const run = runs.workflow_runs[0]
+    if (runs.workflow_runs.length > 1 || (run !== undefined && (run.status !== 'completed' || run.conclusion !== 'failure' || !Number.isSafeInteger(run.id)))) return unsettled
+    if (run === undefined && !(Date.now() - Date.parse(previous.merged_at ?? '') > missingRunGraceMs)) return unsettled
+    let jobs: WorkflowJob[] = []
+    if (run !== undefined) {
+      const jobPages = api(`actions/runs/${run.id}/jobs?filter=all&per_page=100`, true)
+      if (!Array.isArray(jobPages) || !jobPages.every(page => Array.isArray((page as {jobs?: unknown}).jobs))) throw new Error('Invalid Release job response')
+      jobs = (jobPages as {total_count: number; jobs: WorkflowJob[]}[]).flatMap(page => page.jobs)
+      if ((jobPages[0] as {total_count?: number} | undefined)?.total_count !== jobs.length) throw new Error('Invalid Release job response')
+    }
+    const tagCommits: string[] = []
+    for (const ref of pages(api('git/matching-refs/tags', true)) as {object?: {sha?: string; type?: string}}[]) {
+      let object = ref.object
+      if (object?.type === 'tag') object = (api(`git/tags/${object.sha}`) as {object?: {sha?: string; type?: string}}).object
+      if (object?.type !== 'commit' || !objectId.test(object.sha ?? '')) throw new Error('Unverifiable tag; reconcile manually')
+      tagCommits.push(object.sha ?? '')
+    }
+    const releases = pages(api('releases?per_page=100', true)) as FailedBatchEvidence['releases']
+    const state = supersessionState(failed, previous.merged_at ?? '', {runs: runs.workflow_runs, jobs, tagCommits, releases}, Date.now())
+    if (state === 'rerunnable') {
+      const until = new Date(Date.parse(run?.created_at ?? '') + rerunWindowMs).toISOString()
+      return `Previous batch failed before publication, but Release run ${run?.id} can still be re-run until ${until}. Delete that run after checking it, or wait until then; no action taken.`
+    }
+    if (state !== 'final') return unsettled
+  }
+  // Only a predecessor that is the published release can waive the hold. A superseded batch can
+  // never become the published source, because no run for it can publish, so its replacement
+  // stays held until the owner approves its head or removes the hold.
+  const previousUnheld = previousUnheldBefore && previous?.merge_commit_sha === source
   for (const tag of [release.tag_name, 'latest']) {
     const actual = run('docker', ['buildx', 'imagetools', 'inspect', `ghcr.io/fro-bot/dashboard:${tag}`, '--format', '{{.Manifest.Digest}}']).trim()
     if (actual !== digest) throw new Error(`Published image digest mismatch for ${tag}; no action taken.`)
@@ -174,7 +271,10 @@ export function runPending(mode: 'prepare' | 'review' | 'schedule', env: NodeJS.
       if ((api('git/ref/heads/main') as {object?: {sha?: string}}).object?.sha !== main) return 'Main advanced; preparation skipped.'
       write(notes)
       run('git', ['add', '--', 'docs/releases/batch.md'])
-      if (run('git', ['diff', '--cached', '--name-only']).trim() !== 'docs/releases/batch.md') throw new Error('Expected a notes-only change')
+      const staged = run('git', ['diff', '--cached', '--name-only']).trim()
+      // The notes already on main: nothing release-eligible landed since they were generated.
+      if (staged === '' && !existing) return 'No new release-eligible changes since the last batch; nothing to prepare.'
+      if (staged !== 'docs/releases/batch.md') throw new Error('Expected a notes-only change')
       run('git', ['-c', 'user.name=fro-bot[bot]', '-c', 'user.email=109017866+fro-bot[bot]@users.noreply.github.com', 'commit', '--no-gpg-sign', '-m', 'chore: prepare release notes'])
       head = run('git', ['rev-parse', 'HEAD']).trim()
       if (!objectId.test(head) || run('git', ['rev-list', '--parents', '-n', '1', head]).trim() !== `${head} ${main}`) throw new Error('Generated commit has unexpected parent')
