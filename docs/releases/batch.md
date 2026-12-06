@@ -14,3 +14,5 @@
 - fix(docker): upgrade libzstd1 in the runtime stage for CVE-2026-124851 (#967) (3756341b7211)
 - test(operator): pin validateDynamicId copies to the server owner (#976) (01acee1bfedf)
 - chore(dev): update dependency vite to v8.4.1 (#979) (6168beb8583c)
+- fix(docker): apply all Debian updates in the runtime stage (#986) (1338778508b2)
+- fix(release): remove release holds and waits, keep the batched release PR (#987) (f1ca8fa6e437)
