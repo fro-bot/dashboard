@@ -138,6 +138,37 @@ visible in code scanning.
 A further `perl-base` CVE, CVE-2026-9538, is `fix_deferred` on both Debian 12 and
 13. It has no fixed version, so it never blocked the gate, and it stays visible.
 
+## Debian security fixes that land before the base tag is rebuilt
+
+A Renovate digest bump only helps after upstream rebuilds `node:24-trixie-slim`. Debian's
+`trixie-security` archive usually publishes a fix days earlier, so the enforcement pass fails on
+a fixable finding that no available digest carries yet. It happened twice in one week:
+
+- `libzstd1` CVE-2026-124851 (fixed in `1.5.7+dfsg-1+deb13u1`). PR #967 added an
+  `--only-upgrade libzstd1` step to the runtime stage.
+- `libssl3t64` and `openssl-provider-legacy` CVE-2026-107494 and CVE-2026-124709 (fixed in
+  `3.5.10-1~deb13u1`). This failed the 2026.12.0 batch in Release run 47609631554, because the
+  named-package step did not cover OpenSSL.
+
+The runtime stage now runs `apt-get update && apt-get upgrade -y` and then removes the package
+lists. `upgrade` only moves packages already in the base to their newest Debian version. It never
+installs or removes a package, so the package set stays the same and every published Debian fix
+reaches the image when it is built. `test/dockerfile-boundary.test.ts` fails if that step goes
+missing, moves to a discarded stage, runs after `USER`, or narrows back to named packages.
+
+The gate still fails when a fix exists in the base image and the build does not pick it up, and
+the reporting pass still lists every unfixed finding. To confirm what the archive ships when the
+gate fails, read the archive index directly; Docker is not needed:
+
+```sh
+curl -s https://deb.debian.org/debian-security/dists/trixie-security/main/binary-amd64/Packages.xz \
+  | xz -d | awk '/^Package: (libssl3t64|openssl-provider-legacy)$/{p=$2} /^Version:/{if(p){print p, $2; p=""}}'
+```
+
+The Release job builds and scans the image only after a batch merges. A batch that fails this
+gate has to be replaced through the "Recover a failed release" steps in
+`docs/runbooks/dashboard-releases.md`, after the fix lands on `main`.
+
 ## When to Apply
 
 - An automated report or audit flags `trivy/release-image` alerts as outstanding

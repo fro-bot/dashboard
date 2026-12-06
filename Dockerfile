@@ -44,11 +44,14 @@ FROM node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc
 
 WORKDIR /app
 
-# Debian's security archive ships libzstd1 1.5.7+dfsg-1+deb13u1 (CVE-2026-124851) before the
-# node base tag is rebuilt, and the release gate fails on a fixable HIGH. Upgrade only that
-# package; drop this once the pinned base already carries it. Only this stage ships.
+# Debian's security archive ships fixes before the node base tag is rebuilt (libzstd1 for
+# CVE-2026-124851, then libssl3t64/openssl-provider-legacy 3.5.10 for CVE-2026-107494 and
+# CVE-2026-124709), and the release Trivy gate fails on any fixable HIGH/CRITICAL. Upgrade
+# every package already in the base so the image carries each published Debian fix at build
+# time. `upgrade` never installs or removes packages. Only this stage ships.
+# test/dockerfile-boundary.test.ts keeps this upgrade in the runtime stage.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy only the production dependency tree. Package manifests and package-manager
