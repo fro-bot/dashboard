@@ -25,7 +25,7 @@ Today nothing in the dashboard looks at the resolved tree after the day a floor 
 
 - `bun run lint` is ESLint and does not read the lockfile.
 - [`dependency-review.yaml`](../../../.github/workflows/dependency-review.yaml) runs on `pull_request` and scans manifests that change in that pull request. A vulnerable version already resting in `bun.lock` is invisible to it.
-- The scheduled workflows (`codeql.yaml`, `scorecard.yaml`, `release-pending.yaml`) do not audit dependencies.
+- The scheduled workflows (`codeql.yaml`, `scorecard.yaml`) do not audit dependencies.
 
 At the time of writing, `bun audit --json` on the lockfile reports no `high` or `critical` advisory (three `moderate`, one `low`), and every floored package resolves at or above its floor. That is a point-in-time reading, not a standing guarantee.
 
