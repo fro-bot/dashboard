@@ -252,3 +252,60 @@ describe('Dockerfile boundary checker (error paths)', () => {
     expect(findBoundaryViolations(mutated)).toEqual([`${PROD_DEPS_STAGE} stage has no bun install`])
   })
 })
+
+/**
+ * The release Trivy gate fails on any fixable HIGH/CRITICAL. Debian publishes security fixes
+ * before the node base tag is rebuilt, so the runtime stage upgrades every installed package at
+ * build time instead of naming packages one CVE at a time (#967 libzstd1, then OpenSSL 3.5.10).
+ */
+function runtimeUpgradeViolations(dockerfile: string): string[] {
+  const runtime = parseStages(dockerfile).at(-1)
+  if (runtime === undefined) return ['no stages found']
+  const index = runtime.instructions.findIndex(i => i.keyword === 'RUN' && /\bapt-get\s+(?:\S+\s+)*upgrade\b/.test(i.args))
+  if (index === -1) return ['runtime stage does not upgrade its Debian packages']
+  const upgrade = runtime.instructions[index]?.args ?? ''
+  const violations: string[] = []
+  if (!/\bapt-get\s+update\b/.test(upgrade)) violations.push('runtime upgrade does not refresh package lists first')
+  if (/--only-upgrade\b/.test(upgrade)) violations.push('runtime upgrade is limited to named packages')
+  if (!/rm\s+-rf\s+\/var\/lib\/apt\/lists/.test(upgrade)) violations.push('runtime upgrade leaves package lists in the image')
+  if (runtime.instructions.findIndex(i => i.keyword === 'USER') < index && runtime.instructions.some(i => i.keyword === 'USER')) {
+    violations.push('runtime upgrade runs after USER')
+  }
+  return violations
+}
+
+describe('Dockerfile runtime Debian upgrade', () => {
+  const upgrade = 'RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*'
+  const withUpgrade = (run: string) => `FROM node:24\n${run}\nCOPY src/ ./src/\nUSER node\n`
+
+  it('upgrades every installed package in the real runtime stage', () => {
+    expect(runtimeUpgradeViolations(readFileSync(resolve(repoRoot, 'Dockerfile'), 'utf8'))).toEqual([])
+  })
+
+  it('accepts a full upgrade split across continuation lines', () => {
+    expect(runtimeUpgradeViolations(withUpgrade(upgrade.replaceAll(' && ', ' \\\n    && ')))).toEqual([])
+  })
+
+  it('rejects a runtime stage with no upgrade', () => {
+    expect(runtimeUpgradeViolations('FROM node:24\nCOPY src/ ./src/\n')).toEqual(['runtime stage does not upgrade its Debian packages'])
+  })
+
+  it('rejects an upgrade only in a discarded build stage', () => {
+    expect(runtimeUpgradeViolations(`FROM node:24 AS builder\n${upgrade}\nFROM node:24\nCOPY src/ ./src/\n`)).toEqual(['runtime stage does not upgrade its Debian packages'])
+  })
+
+  it('rejects an upgrade limited to named packages', () => {
+    const named = 'RUN apt-get update && apt-get install -y --only-upgrade libzstd1 && rm -rf /var/lib/apt/lists/*'
+    expect(runtimeUpgradeViolations(withUpgrade(named))).toEqual(['runtime stage does not upgrade its Debian packages'])
+    expect(runtimeUpgradeViolations(withUpgrade(upgrade.replace('upgrade -y', 'upgrade -y --only-upgrade libssl3t64')))).toEqual(['runtime upgrade is limited to named packages'])
+  })
+
+  it('rejects an upgrade without a fresh package list or that leaves the lists behind', () => {
+    expect(runtimeUpgradeViolations(withUpgrade(upgrade.replace('apt-get update && ', '')))).toEqual(['runtime upgrade does not refresh package lists first'])
+    expect(runtimeUpgradeViolations(withUpgrade(upgrade.replace(' && rm -rf /var/lib/apt/lists/*', '')))).toEqual(['runtime upgrade leaves package lists in the image'])
+  })
+
+  it('rejects an upgrade after USER drops root', () => {
+    expect(runtimeUpgradeViolations(`FROM node:24\nUSER node\n${upgrade}\n`)).toEqual(['runtime upgrade runs after USER'])
+  })
+})
