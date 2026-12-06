@@ -20,6 +20,15 @@ The Release workflow cannot be started manually. If publication stops, open the 
 
 If the guard reports no associated pull request, make sure that GitHub now links the squash to the merged PR. If the publisher was skipped and no release exists for that squash, rerun the workflow for that commit.
 
+If Release failed before it published anything, rerunning it rebuilds the old commit. That doesn't help when the fix landed on `main` after the batch merged. In that case Release Pending replaces the failed batch on its next `prepare` run. That run starts after the next push to `main`, or when the owner runs Release Pending on `main` in `prepare` mode. It opens a new `release/pending` pull request from current `main`. Its notes start from the last published release, so they include the changes from the failed batch. Release Pending replaces a batch only when all of these are true:
+
+- Exactly one Release run exists for the squash commit. It is complete and failed.
+- In every attempt of that run, the Release job failed and skipped the publication steps: creating the tag, promoting the release image tags, creating the GitHub Release, and promoting `latest`.
+- No Git tag points at the squash commit, and no GitHub Release targets it or names it as `Source`.
+- The `latest` image still has the digest from the last published release.
+
+If any of these checks fails, Release Pending keeps reporting `Previous batch publication has not settled` and makes no changes. Compare the run, tag, GitHub Release and image yourself before you go further. The new pull request always starts with `release-hold`. To release it, approve its current commit, or remove the hold yourself. The Trivy gate, the review gate and the digest checks apply to it as they do to any batch. Don't rerun the failed Release run after the new batch merges.
+
 If the image is published but the deployment request fails, request deployment in infra. Use the version and digest from the GitHub Release. Do not republish the image.
 
 If Release Pending reports `Unknown merged predecessor merger`, check the merge history of `release/pending` against the last published release. Identify who merged each newer pull request before retrying. Do not merge another batch while the merger is unknown.

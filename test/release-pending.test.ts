@@ -1,6 +1,6 @@
 import {describe, expect, it, vi} from 'vitest'
 
-import {baselineFromRelease, canRelease, mergeArguments, runPending, scheduleAttemptAllowed} from '../scripts/release-pending.ts'
+import {baselineFromRelease, canRelease, failedBeforePublication, mergeArguments, publicationSteps, runPending, scheduleAttemptAllowed} from '../scripts/release-pending.ts'
 
 const sha = 'a'.repeat(40)
 const other = 'b'.repeat(40)
@@ -92,6 +92,7 @@ it('prepares a held PR and reuses its unchanged head', () => {
     if (path.endsWith('/git/ref/heads/main')) return JSON.stringify({object: {sha: main}})
     if (path.endsWith('/releases/latest')) return JSON.stringify({tag_name: '2026.11.1', body: `Source: ${main}\nDigest: ghcr.io/fro-bot/dashboard@sha256:${'c'.repeat(64)}`})
     if (path.includes('/issues/42/events?')) return JSON.stringify([[]])
+    if (path.includes('/actions/workflows/release.yaml/runs?')) return JSON.stringify({total_count: 0, workflow_runs: []})
     throw new Error(`Unexpected gh: ${args.join(' ')}`)
   }
   const env = {GITHUB_REPOSITORY: 'fro-bot/dashboard'}
@@ -215,6 +216,7 @@ describe('review transport', () => {
       if (path.endsWith('/pulls/44')) return JSON.stringify({...pr, number: 44, state: 'closed', merged: true, merged_at: '2026-11-18T15:00:00Z', merge_commit_sha: sha, merged_by: {type: 'Bot', id: 109017866, login: 'fro-bot[bot]'}})
       if (path.endsWith('/git/ref/heads/main')) return JSON.stringify({object: {sha: main}})
       if (path.endsWith('/git/ref/heads/release/pending')) return JSON.stringify({object: {sha: refSha}})
+      if (path.includes('/actions/workflows/release.yaml/runs?')) return JSON.stringify({total_count: 0, workflow_runs: []})
       if (path.endsWith('/releases/latest')) return JSON.stringify({tag_name: '2026.11.1', body: `Source: ${main}\nDigest: ghcr.io/fro-bot/dashboard@sha256:${'c'.repeat(64)}`})
       if (path.endsWith('/pulls/42/reviews?per_page=100')) return JSON.stringify([[{user: {id: 831617}, state: 'APPROVED', commit_id: sha}]])
       if (path.endsWith('/issues/42/events?per_page=100')) return JSON.stringify([[]])
@@ -297,5 +299,144 @@ describe('merge decisions', () => {
       'api', '--method', 'PUT', 'repos/fro-bot/dashboard/pulls/42/merge', '-f', 'merge_method=squash', '-f', `sha=${sha}`,
     ])
     expect(() => mergeArguments('fro-bot/dashboard', 42, 'main')).toThrow()
+  })
+})
+
+describe('failed batch supersession', () => {
+  const failed = 'f'.repeat(40)
+  const releaseJob = (attempt: number, conclusion: (name: string) => string | null = () => 'skipped') => ({
+    run_id: 7,
+    name: 'Release',
+    run_attempt: attempt,
+    conclusion: 'failure',
+    steps: [
+      {name: '🚦 Enforce fixed HIGH/CRITICAL vulnerabilities', conclusion: 'failure'},
+      ...publicationSteps.map(name => ({name, conclusion: conclusion(name)})),
+      {name: '🧹 Cleanup on failure (delete Git ref + release)', conclusion: 'success'},
+    ],
+  })
+  const run = {id: 7, path: '.github/workflows/release.yaml', head_sha: failed, event: 'push', head_branch: 'main', status: 'completed', conclusion: 'failure', run_attempt: 1}
+  const evidence = {
+    runs: [run],
+    jobs: [{run_id: 7, name: 'Release guard', run_attempt: 1, conclusion: 'success', steps: []}, releaseJob(1)],
+    tagCommits: [sha],
+    releases: [{tag_name: '2026.11.1', target_commitish: 'main', body: `Source: ${sha}`}],
+  }
+
+  it('accepts only a completed Release failure that published nothing', () => {
+    expect(failedBeforePublication(failed, evidence)).toBe(true)
+    expect(failedBeforePublication(failed, {...evidence, runs: []})).toBe(false)
+    expect(failedBeforePublication(failed, {...evidence, runs: [run, {...run, id: 8}]})).toBe(false)
+    for (const change of [{status: 'in_progress', conclusion: null}, {conclusion: 'success'}, {conclusion: 'cancelled'}, {head_sha: sha}, {event: 'workflow_dispatch'}, {head_branch: 'release/pending'}, {path: '.github/workflows/other.yaml'}]) {
+      expect(failedBeforePublication(failed, {...evidence, runs: [{...run, ...change}]})).toBe(false)
+    }
+  })
+
+  it('refuses when any attempt reached a publication step', () => {
+    for (const name of publicationSteps) {
+      for (const outcome of ['success', 'failure', null]) {
+        expect(failedBeforePublication(failed, {...evidence, jobs: [releaseJob(1, step => step === name ? outcome : 'skipped')]})).toBe(false)
+      }
+    }
+    expect(failedBeforePublication(failed, {...evidence, jobs: [{...releaseJob(1), steps: releaseJob(1).steps.filter(step => step.name !== publicationSteps[0])}]})).toBe(false)
+    expect(failedBeforePublication(failed, {...evidence, jobs: [{...releaseJob(1), conclusion: 'skipped', steps: []}]})).toBe(false)
+    const rerun = {...run, run_attempt: 2}
+    expect(failedBeforePublication(failed, {...evidence, runs: [rerun], jobs: [releaseJob(1), releaseJob(2)]})).toBe(true)
+    expect(failedBeforePublication(failed, {...evidence, runs: [rerun], jobs: [releaseJob(2)]})).toBe(false)
+    expect(failedBeforePublication(failed, {...evidence, runs: [rerun], jobs: [releaseJob(1), releaseJob(2, step => step === publicationSteps[0] ? 'success' : 'skipped')]})).toBe(false)
+    expect(failedBeforePublication(failed, {...evidence, jobs: [releaseJob(1), releaseJob(2)]})).toBe(false)
+    expect(failedBeforePublication(failed, {...evidence, jobs: [{...releaseJob(1), run_id: 8}]})).toBe(false)
+  })
+
+  it('refuses when a tag or GitHub Release refers to the squash', () => {
+    expect(failedBeforePublication(failed, {...evidence, tagCommits: [sha, failed]})).toBe(false)
+    expect(failedBeforePublication(failed, {...evidence, releases: [{tag_name: '2026.12.0', target_commitish: failed, body: ''}]})).toBe(false)
+    expect(failedBeforePublication(failed, {...evidence, releases: [{tag_name: '2026.12.0', target_commitish: 'main', body: `Notes\r\nSource: ${failed}\r\n`}]})).toBe(false)
+  })
+
+  it('prepares a held batch from the last published release over a failed batch', () => {
+    const main = 'b'.repeat(40)
+    const source = 'c'.repeat(40)
+    const head = 'd'.repeat(40)
+    let tagged = false
+    let status = 'completed'
+    let ref = ''
+    let committed = false
+    let held = false
+    let created = false
+    const renders: string[][] = []
+    const writes: string[][] = []
+    const user = {id: 109017866, login: 'fro-bot[bot]'}
+    const base = {ref: 'main', repo: {full_name: 'fro-bot/dashboard'}}
+    const failedPr = {number: 911, state: 'closed', title: 'chore: release 2026.12.0', body: '', merged_at: '2026-12-01T15:00:00Z', merge_commit_sha: failed, user, head: {sha: 'e'.repeat(40), ref: 'release/pending', repo: {full_name: 'fro-bot/dashboard'}}, base, labels: []}
+    const pr = () => ({number: 990, state: 'open', title: 'chore: release 2026.12.0', body: '', merged_at: null, merge_commit_sha: null, user, head: {sha: head, ref: 'release/pending', repo: {full_name: 'fro-bot/dashboard'}}, base, labels: held ? [{name: 'release-hold'}] : []})
+    const run = (cmd: string, args: string[], write = false): string => {
+      if (write) writes.push([cmd, ...args])
+      if (cmd === 'node') return '2026.12.0\n'
+      if (cmd === 'docker') return `sha256:${'c'.repeat(64)}\n`
+      if (cmd === 'git') {
+        if (args[0] === 'rev-parse' && args[1]?.startsWith('refs/tags/')) return source
+        if (args[0] === 'rev-parse' && args[1] === '--is-shallow-repository') return 'false'
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD') return committed ? head : main
+        if (args[0] === 'remote') return 'https://github.com/fro-bot/dashboard.git'
+        if (args[0] === 'ls-remote') return ref ? `${ref}\trefs/heads/release/pending\n` : ''
+        if (args[0] === 'status' || args[0] === 'add') return ''
+        if (args[0] === 'diff') return 'docs/releases/batch.md'
+        if (args[0] === 'rev-list') return `${args[4]} ${main}`
+        if (args.includes('commit')) {
+          committed = true
+          return ''
+        }
+        if (args[0] === 'push') {
+          ref = head
+          return ''
+        }
+        throw new Error(`Unexpected git: ${args.join(' ')}`)
+      }
+      const path = args.find(arg => arg.startsWith('repos/')) ?? ''
+      if (write && path.endsWith('/pulls')) {
+        created = true
+        return JSON.stringify(pr())
+      }
+      if (write && path.endsWith('/issues/990/labels')) {
+        held = true
+        return '[]'
+      }
+      if (path.includes('/pulls?')) return JSON.stringify([[...(created ? [pr()] : []), failedPr]])
+      if (path.endsWith('/pulls/911')) return JSON.stringify({...failedPr, merged: true, merged_by: {type: 'Bot', ...user}})
+      if (path.endsWith('/pulls/990')) return JSON.stringify(pr())
+      if (path.endsWith('/releases/latest')) return JSON.stringify({tag_name: '2026.11.1', body: `Source: ${source}\nDigest: ghcr.io/fro-bot/dashboard@sha256:${'c'.repeat(64)}`})
+      if (path.endsWith(`/actions/workflows/release.yaml/runs?head_sha=${failed}&per_page=100`)) {
+        return JSON.stringify({total_count: 1, workflow_runs: [{...evidence.runs[0], status, conclusion: status === 'completed' ? 'failure' : null}]})
+      }
+      if (path.endsWith('/actions/runs/7/jobs?filter=all&per_page=100')) return JSON.stringify([{total_count: 2, jobs: evidence.jobs}])
+      if (path.endsWith('/git/matching-refs/tags')) return JSON.stringify([[{ref: 'refs/tags/2026.11.1', object: {type: 'commit', sha: tagged ? failed : source}}]])
+      if (path.endsWith('/releases?per_page=100')) return JSON.stringify([[{tag_name: '2026.11.1', target_commitish: 'main', body: `Source: ${source}`}]])
+      if (path.endsWith('/git/ref/heads/main')) return JSON.stringify({object: {sha: main}})
+      if (path.includes('/issues/990/events?')) return JSON.stringify([[]])
+      throw new Error(`Unexpected gh: ${args.join(' ')}`)
+    }
+    const env = {GITHUB_REPOSITORY: 'fro-bot/dashboard'}
+    const prepare = () => runPending('prepare', env, run, (_dir, from, to) => {
+      renders.push([from, to])
+      return '# Release changes\n\n- Fix image\n'
+    }, () => {})
+    status = 'in_progress'
+    expect(prepare()).toMatch(/not settled/i)
+    status = 'completed'
+    tagged = true
+    expect(prepare()).toMatch(/not settled/i)
+    expect(writes).toEqual([])
+    expect(renders).toEqual([])
+    tagged = false
+    expect(prepare()).toMatch(/prepared/i)
+    expect(renders).toEqual([[source, main]])
+    expect(held).toBe(true)
+    expect(writes.map(write => write.slice(0, 4))).toEqual([
+      ['git', 'push', '--force-with-lease=refs/heads/release/pending:', 'origin'],
+      ['gh', 'api', '--method', 'POST'],
+      ['gh', 'api', '--method', 'POST'],
+    ])
+    expect(writes[2]).toContain('labels[]=release-hold')
   })
 })

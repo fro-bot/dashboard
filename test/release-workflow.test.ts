@@ -13,8 +13,11 @@ import process from 'node:process'
 import {describe, expect, it} from 'vitest'
 import {parse} from 'yaml'
 
+import {publicationSteps} from '../scripts/release-pending.ts'
+
 interface Step {
   readonly name?: string
+  readonly if?: string
   readonly id?: string
   readonly uses?: string
   readonly with?: Record<string, unknown>
@@ -197,5 +200,22 @@ describe('release workflow — batch push guard', () => {
     } finally {
       rmSync(dir, {recursive: true, force: true})
     }
+  })
+})
+
+describe('release workflow — failed batch supersession evidence', () => {
+  it('runs every publication step that release-pending checks after the Trivy gate and token mint', () => {
+    const names = (workflow.jobs.release?.steps ?? []).map(step => step.name)
+    const gate = names.indexOf('🚦 Enforce fixed HIGH/CRITICAL vulnerabilities')
+    const mint = names.indexOf('🤖 Get App token for publication')
+    const positions = publicationSteps.map(name => names.indexOf(name))
+    expect(gate).toBeGreaterThan(-1)
+    expect(mint).toBeGreaterThan(gate)
+    expect(positions.every(position => position > mint)).toBe(true)
+    expect(positions).toEqual([...positions].sort((a, b) => a - b))
+    expect(publicationSteps.map(name => names.filter(candidate => candidate === name).length)).toEqual(publicationSteps.map(() => 1))
+    const publishing = (workflow.jobs.release?.steps ?? []).filter(step => step.if !== 'failure()' &&
+      /git\/refs|gh release (?:create|edit)|imagetools create/u.test(step.run ?? ''))
+    expect(publishing.map(step => step.name)).toEqual(publicationSteps)
   })
 })
