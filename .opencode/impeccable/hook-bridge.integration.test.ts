@@ -961,10 +961,19 @@ describe('engine warm-up through createHook, with a stalled first-use download',
         hookSpawns += 1
         return createSpawnRunner({ scriptPath: launcher, command: launcher, args: ['hook'] })(hookPayload, opts)
       }
+      const warmup = createEngineWarmup(launcher, worktree(), { timeoutMs: STALLED_DOWNLOAD_TIMEOUT_MS, killGraceMs: 200 })
+      // Tracks when the warm-up itself settles; that can trail the download group's exit on a loaded host.
+      let warmupSettled = false
       const hook = createHook({
         runDetector: spawnCounting,
         worktree: worktree(),
-        warmEngine: createEngineWarmup(launcher, worktree(), { timeoutMs: STALLED_DOWNLOAD_TIMEOUT_MS, killGraceMs: 200 }),
+        warmEngine: async () => {
+          try {
+            return await warmup()
+          } finally {
+            warmupSettled = true
+          }
+        },
         engineReadyWaitMs: 300,
       })
       const edit = { tool: 'edit', sessionID: 's', callID: 'c', args: { filePath: '/repo/src/App.tsx' } }
@@ -985,6 +994,9 @@ describe('engine warm-up through createHook, with a stalled first-use download',
 
       // The warm-up keeps running past the hook's wait, and its group is killed at its own timeout.
       await expectMarkerProcessesGone(marker, STALLED_DOWNLOAD_TIMEOUT_MS + 3000)
+      // The group is gone before the warm-up finishes its own cleanup and settles as failed.
+      await waitUntil(() => warmupSettled, 3000)
+      expect(warmupSettled).toBe(true)
 
       const second = { title: 't', output: 'ok', metadata: {} }
       await hook(edit, second)
