@@ -388,7 +388,7 @@ jobs:
 
       - name: Run Fro Bot
         id: fro-bot-agent
-        uses: fro-bot/agent@279a0bf91f78ee467fedfcbbf1018c6aa2b067bf # v0.164.1
+        uses: fro-bot/agent@c34441857757b951ef0ca29209c62b10ce473261 # v0.165.0
         env:
           OPENCODE_PROMPT_ARTIFACT: 'true'
           TASK_PROMPT: >-
