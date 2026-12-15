@@ -86,9 +86,11 @@ interface OperatorProps {
    * Passed through to the runtime seam for inclusion in launch requests.
    */
   readonly fixtureSessionId?: string
+  /** False while another view shows; the operator stays mounted but hidden. Defaults to true. */
+  readonly isActive?: boolean
 }
 
-export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, fixtureEndpointBase, fixtureSessionId}: OperatorProps) {
+export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, fixtureEndpointBase, fixtureSessionId, isActive = true}: OperatorProps) {
   const headline = getStateHeadline(state)
   const detail = getStateDetail(state)
   const actionReason = getStateActionReason(state)
@@ -124,8 +126,13 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
 
   // Escape closes the drawer; Tab is trapped in it. The trap listens on the window: once an in-flight
   // request disables the focused submit button, key events no longer reach the drawer.
+  // A hidden or non-ready operator closes the drawer without moving focus to its hidden trigger.
   useEffect(() => {
     if (!isLaunchOpen) return
+    if (!isActive || state !== 'ready') {
+      setIsLaunchOpen(false)
+      return
+    }
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         closeDrawer()
@@ -149,12 +156,12 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isLaunchOpen])
+  }, [isLaunchOpen, isActive, state])
 
   // Focus the first enabled control inside the drawer when opened, else Close: a pending request
   // disables the form, and :disabled also matches the controls of a disabled fieldset.
   useEffect(() => {
-    if (isLaunchOpen) {
+    if (isLaunchOpen && isActive && state === 'ready') {
       const container = drawerRef.current
       if (container) {
         const first = Array.from(container.querySelectorAll<HTMLElement>(
@@ -163,7 +170,7 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
         ;(first ?? container.querySelector<HTMLElement>('[data-testid="close-drawer-btn"]'))?.focus()
       }
     }
-  }, [isLaunchOpen])
+  }, [isLaunchOpen, isActive, state])
 
   // Handle successful launch (close drawer & focus new card)
   useEffect(() => {

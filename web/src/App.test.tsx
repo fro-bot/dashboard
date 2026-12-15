@@ -683,6 +683,35 @@ describe('App — wiki view', () => {
     expect(screen.queryByTestId('wiki-list')).toBeNull()
   })
 
+  it('Back to the wiki releases the Launch drawer focus trap, and the trap works again on Runs', async () => {
+    await renderApp()
+    fireEvent.click(screen.getByRole('button', {name: 'Wiki'}))
+    fireEvent.click(screen.getByRole('button', {name: 'Runs'}))
+    const trigger = screen.getByTestId('launch-trigger-btn')
+    fireEvent.click(trigger)
+    const drawer = screen.getByTestId('launch-drawer')
+    expect(drawer).toHaveStyle({display: 'block'})
+
+    await traverse(-1)
+    expect(window.location.pathname).toBe('/wiki')
+    expect(operatorWrapper().style.display).toBe('none')
+    expect(drawer).toHaveStyle({display: 'none'})
+    expect(document.activeElement).not.toBe(trigger)
+
+    const wikiNav = screen.getByRole('button', {name: 'Wiki'})
+    wikiNav.focus()
+    expect(fireEvent.keyDown(wikiNav, {key: 'Tab'})).toBe(true)
+    expect(document.activeElement).toBe(wikiNav)
+    expect(fireEvent.keyDown(wikiNav, {key: 'Tab', shiftKey: true})).toBe(true)
+    expect(document.activeElement).toBe(wikiNav)
+
+    fireEvent.click(screen.getByRole('button', {name: 'Runs'}))
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    wikiNav.focus()
+    expect(fireEvent.keyDown(wikiNav, {key: 'Tab'})).toBe(false)
+    expect(drawer.contains(document.activeElement)).toBe(true)
+  })
+
   it('creates the operator runtime once, however the views change', async () => {
     const runtimeModule = await import('./operator/runtime.ts')
     await renderApp()
