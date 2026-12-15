@@ -50,7 +50,10 @@ describe('launch idempotency key', () => {
   })
 
   /** Mount over a `/runs` handler that gets the 1-based attempt number; two repos are on offer. */
-  async function mount(runs: Handler = () => jsonResponse(202, {runId: 'run-idem-001'})) {
+  async function mount(
+    runs: Handler = () => jsonResponse(202, {runId: 'run-idem-001'}),
+    csrf: Handler = () => jsonResponse(200, {csrfToken: 'tok'}),
+  ) {
     vi.doMock(STREAM_SPECIFIER, () => ({
       initOperatorStream: vi.fn(),
       takeUsableFinishedRun: vi.fn(() => undefined),
@@ -64,8 +67,10 @@ describe('launch idempotency key', () => {
 
     const sent: SentRun[] = []
     const dispatches: RequestInit[] = []
+    let csrfCalls = 0
+    vi.stubGlobal('confirm', vi.fn(() => true))
     vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
-      if (input.endsWith('/session/csrf')) return jsonResponse(200, {csrfToken: 'tok'})
+      if (input.endsWith('/session/csrf')) return csrf(++csrfCalls)
       if (input.endsWith('/repos')) {
         return jsonResponse(200, [{owner: 'fro-bot', repo: 'agent'}, {owner: 'fro-bot', repo: 'dashboard'}])
       }
@@ -89,7 +94,7 @@ describe('launch idempotency key', () => {
         <textarea id="launch-prompt" name="prompt"></textarea>
         <div id="launch-prompt-status" role="status"></div>
         <div id="launch-error" role="alert" hidden></div>
-        <button type="submit">Launch</button>
+        <button type="submit" disabled>Launch</button>
       </form>
       <div data-role="run-index-list"></div>`
 
@@ -151,7 +156,8 @@ describe('launch idempotency key', () => {
       expect(JSON.parse(String(request.body))).toEqual({repo: 'fro-bot/agent', task: 'a prompt', idempotencyKey: expect.any(String)})
     }
     expect(new Set(keysOf(m.sent)).size).toBe(1)
-    expect(m.results[1]).toEqual({repo: 'fro-bot/agent', accepted: true})
+    expect(m.results[1]).toEqual({repo: 'fro-bot/agent', accepted: true, priorUncertain: true})
+    expect(globalThis.confirm).toHaveBeenCalledOnce()
     expect(m.form.querySelector('button')?.textContent).toBe('Launch')
     expect(document.querySelector('[data-testid="run-card"]')).toBeNull()
     expect(m.textarea.value).toBe('')
@@ -241,23 +247,55 @@ describe('launch idempotency key', () => {
     await m.submit()
     await m.submit()
     expect(m.form.textContent).toContain(text)
-    expect(m.form.textContent).toContain('An earlier attempt may already have started this workflow.')
+    expect(m.form.textContent).not.toContain('earlier')
+    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: false, priorUncertain: true})
     await m.submit()
-    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: true})
+    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: true, priorUncertain: true})
     expect(new Set(keysOf(m.sent)).size).toBe(1)
     expect(vi.getTimerCount()).toBe(0)
+    expect(globalThis.confirm).toHaveBeenCalledTimes(2)
     workflow().checked = true
     await m.submit()
     expect(new Set(keysOf(m.sent)).size).toBe(2)
+    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: true})
+    expect(globalThis.confirm).toHaveBeenCalledTimes(2)
   })
 
-  it('retries a fresh 429 with the same key and no uncertainty note', async () => {
+  it.each([
+    [500, {}],
+    [200, {outcome: {outcome: 'github-unavailable'}}],
+  ] as const)('asks before retrying an unresolved %s %j, and a cancel sends nothing', async (status, body) => {
+    const m = await mount(attempt => attempt === 2 ? jsonResponse(404, {}) : jsonResponse(status, body))
+    workflow().checked = true
+    await m.submit()
+    await m.submit()
+    const error = m.form.textContent
+    expect(error).toContain('Workflow dispatch is unavailable.')
+    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: false, priorUncertain: true})
+    const results = [...m.results]
+    const calls = vi.mocked(globalThis.fetch).mock.calls.length
+    vi.mocked(globalThis.confirm).mockReturnValueOnce(false)
+    await m.submit()
+    expect(globalThis.confirm).toHaveBeenLastCalledWith(
+      'Retrying may start a second workflow run. Check GitHub Actions for the earlier attempt first. Retry anyway?',
+    )
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(calls)
+    expect(m.form.textContent).toBe(error)
+    expect(m.results).toEqual(results)
+    expect(m.form.querySelector('button')?.disabled).toBe(false)
+    await m.submit()
+    expect(m.dispatches).toHaveLength(3)
+    expect(new Set(keysOf(m.sent)).size).toBe(1)
+  })
+
+  it('retries a fresh 429 with the same key and no prior-uncertainty event', async () => {
     const m = await mount(attempt => attempt === 1 ? jsonResponse(429, {}) : jsonResponse(200, accepted))
     workflow().checked = true
     await m.submit()
-    expect(m.form.textContent).not.toContain('earlier')
+    expect(m.results).toEqual([])
     await m.submit()
     expect(new Set(keysOf(m.sent)).size).toBe(1)
+    expect(globalThis.confirm).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -273,6 +311,7 @@ describe('launch idempotency key', () => {
     workflow().checked = true
     await m.submit()
     expect(new Set(keysOf(m.sent)).size).toBe(2)
+    expect(globalThis.confirm).not.toHaveBeenCalled()
   })
 
   it('expires an idle uncertain key 10 minutes after its last reply, not after minting', async () => {
@@ -367,10 +406,65 @@ describe('launch idempotency key', () => {
     await vi.advanceTimersByTimeAsync(0)
     await m.submit()
 
-    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: true})
+    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: true, priorUncertain: true})
     expect(new Set(keysOf(m.sent)).size).toBe(1)
     expect(m.sent).toHaveLength(m.dispatches.length)
     expect((m.form.querySelector('#launch-mode') as HTMLFieldSetElement).disabled).toBe(false)
+  })
+
+  it.each([
+    ['a fresh submit', false, 1],
+    ['a retry of an unresolved request', true, 1],
+    ['the automatic retry after a 400', false, 2],
+  ] as const)('a teardown during the CSRF refresh before %s sends nothing more', async (_, unresolved, heldCsrf) => {
+    let releaseCsrf: (response: Response) => void = () => {}
+    let csrfCount = 0
+    const m = await mount(
+      attempt => (unresolved && attempt === 1) ? jsonResponse(500, {}) : jsonResponse(400, {}),
+      () => {
+        csrfCount++
+        const target = (unresolved ? 1 : 0) + heldCsrf
+        if (csrfCount !== target) return jsonResponse(200, {csrfToken: 'tok'})
+        return new Promise<Response>(resolve => {
+          releaseCsrf = resolve
+        })
+      },
+    )
+    workflow().checked = true
+    if (unresolved) await m.submit()
+    const before = m.dispatches.length
+    await m.submit()
+    launchModule?.resetLaunchState()
+    const button = m.form.querySelector('button') as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    releaseCsrf(jsonResponse(200, {csrfToken: 'tok'}))
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(m.dispatches).toHaveLength(before + heldCsrf - 1)
+    expect(button.disabled).toBe(true)
+    expect(button.textContent).toBe('Requesting workflow…')
+    await m.remount()
+    expect(button.disabled).toBe(false)
+    await m.submit()
+    const keys = keysOf(m.sent)
+    if (unresolved) expect(keys.at(-1)).toBe(keys[0])
+    if (heldCsrf === 2) expect(keys.at(-1)).not.toBe(keys[0])
+  })
+
+  it('enables Launch only once the submit listener is attached', async () => {
+    const m = await mount()
+    launchModule?.resetLaunchState()
+    const button = m.form.querySelector('button') as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    const original = m.form.addEventListener.bind(m.form)
+    const enabledAt: boolean[] = []
+    vi.spyOn(m.form, 'addEventListener').mockImplementation((type, listener, options) => {
+      if (type === 'submit') enabledAt.push(!button.disabled)
+      original(type, listener, options)
+    })
+    await m.remount()
+    expect(enabledAt).toEqual([false])
+    expect(button.disabled).toBe(false)
   })
 
   it('matches retries on the trimmed task and still sends the task as typed', async () => {

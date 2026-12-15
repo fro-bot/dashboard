@@ -902,6 +902,8 @@ describe('Operator — post-launch focus-steal guard', () => {
 
     const form = document.querySelector('#launch-form') as HTMLFormElement
     const submitBtn = form.querySelector('[type="submit"]') as HTMLButtonElement
+    // The runtime enables the button once attached; there is no runtime here.
+    submitBtn.disabled = false
     submitBtn.focus()
     expect(document.activeElement).toBe(submitBtn)
 
@@ -1022,6 +1024,7 @@ describe('Operator — workflow dispatch', () => {
   const LAUNCH = '/static/operator-launch.js?manual=1'
   const initOperatorStream = vi.fn()
   let dispatchReply: () => Promise<Response>
+  let runIndexInit: () => Promise<string>
   let launchModule: typeof import('../../../public/operator-launch.js') | undefined
   const wire: {url: string; init: RequestInit}[] = []
 
@@ -1032,6 +1035,7 @@ describe('Operator — workflow dispatch', () => {
     wire.length = 0
     initOperatorStream.mockClear()
     dispatchReply = async () => json(200, {outcome: {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'}})
+    runIndexInit = async () => 'empty'
     vi.doMock(STREAM, () => ({
       initOperatorStream,
       takeUsableFinishedRun: vi.fn(() => undefined),
@@ -1040,7 +1044,7 @@ describe('Operator — workflow dispatch', () => {
       resetOutputView: vi.fn(),
     }))
     vi.doMock(RUN_INDEX, () => ({
-      initOperatorRunIndex: vi.fn(async () => 'empty'),
+      initOperatorRunIndex: vi.fn(() => runIndexInit()),
       refreshOperatorRunIndex: vi.fn(async () => false),
       resetRunIndexState: vi.fn(),
       markRunStreamAttached: vi.fn(),
@@ -1106,6 +1110,69 @@ describe('Operator — workflow dispatch', () => {
     expect(wire.some(call => call.url.endsWith('/runs'))).toBe(false)
     expect(initOperatorStream).not.toHaveBeenCalled()
     expect(document.querySelector('[data-testid="run-card"]')).toBeNull()
+  })
+
+  it('cancels a submit before the runtime is ready, so the prompt never reaches the URL', async () => {
+    let ready: () => void = () => {}
+    runIndexInit = () => new Promise(resolve => { ready = () => resolve('empty') })
+    const before = window.location.href
+    render(<Operator state="ready" />)
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    const submit = document.querySelector('#launch-form [type="submit"]') as HTMLButtonElement
+    expect(submit).toBeDisabled()
+
+    fireEvent.input(screen.getByRole('textbox', {name: 'Prompt'}), {target: {value: 'secret prompt'}})
+    expect(fireEvent.submit(document.querySelector('#launch-form') as HTMLFormElement)).toBe(false)
+    expect(window.location.href).toBe(before)
+    expect(wire.some(call => call.url.endsWith('/dispatch') || call.url.endsWith('/runs'))).toBe(false)
+
+    ready()
+    await waitFor(() => expect(submit).toBeEnabled())
+  })
+
+  it('keeps the uncertain warning and Actions link through cancelled, refused and accepted retries', async () => {
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValue(true)
+    vi.stubGlobal('confirm', confirm)
+    const replies = [
+      {outcome: 'github-unavailable'},
+      {outcome: 'invalid-task'},
+      {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'},
+    ]
+    dispatchReply = async () => json(200, {outcome: replies.shift()})
+    const form = () => document.querySelector('#launch-form') as HTMLFormElement
+    const posts = () => wire.filter(call => call.url.endsWith('/dispatch')).length
+    const link = () => screen.getByRole('link', {name: 'View fro-bot/agent runs'})
+
+    const submit = await openWorkflowDrawer('ship it')
+    await screen.findByText(/Delivery uncertain/)
+    expect(link()).toHaveAttribute('href', 'https://github.com/fro-bot/agent/actions')
+    expect(posts()).toBe(1)
+
+    // Cancelled retry: no request, warning stays.
+    await waitFor(() => expect(submit).toBeEnabled())
+    fireEvent.submit(form())
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(posts()).toBe(1)
+    expect(screen.getByText(/Delivery uncertain/)).toBeVisible()
+    expect(link()).toBeVisible()
+
+    // Confirmed retry refused: the refusal is a launch error, the earlier request is still unconfirmed.
+    fireEvent.submit(form())
+    await waitFor(() => expect(posts()).toBe(2))
+    await waitFor(() => expect(document.querySelector('#launch-error')).toBeVisible())
+    expect(document.querySelector('#launch-error')).toHaveTextContent(/refused this task/)
+    expect(screen.getByText(/earlier request is still unconfirmed/i)).toBeVisible()
+    expect(link()).toBeVisible()
+
+    // Confirmed retry accepted: the retry's acceptance does not resolve the earlier request.
+    await waitFor(() => expect(submit).toBeEnabled())
+    fireEvent.submit(form())
+    await screen.findByText(/Retry accepted/)
+    expect(confirm).toHaveBeenCalledTimes(3)
+    expect(posts()).toBe(3)
+    expect(screen.getByText(/earlier request is still unconfirmed/i)).toBeVisible()
+    expect(screen.queryByText(/^Workflow accepted/)).toBeNull()
+    expect(link()).toBeVisible()
   })
 
   it('keeps keyboard focus in the drawer while a workflow request is in flight', async () => {

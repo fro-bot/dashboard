@@ -223,12 +223,15 @@ export type GatewayClientError = GatewayHttpError | GatewayValidationError | Gat
 // Client interface
 // ---------------------------------------------------------------------------
 
+export interface OperatorDispatchClient {
+  readonly dispatchWorkflow: (req: DispatchRequest) => Promise<DispatchResult>
+}
+
 export interface OperatorClient {
   readonly getCurrentSession: () => Promise<Result<SessionDto, GatewayClientError>>
   readonly refreshCsrf: () => Promise<Result<CsrfDto, GatewayClientError>>
   readonly listRepos: () => Promise<Result<RepoSummary[], GatewayClientError>>
   readonly launchRun: (req: LaunchRunRequest) => Promise<Result<LaunchRunResponse, GatewayClientError>>
-  readonly dispatchWorkflow: (req: DispatchRequest) => Promise<DispatchResult>
   readonly getRunSnapshot: (runId: string) => Promise<Result<RunSnapshotDto, GatewayClientError>>
   readonly connectRunStream: (
     runId: string,
@@ -451,7 +454,7 @@ function requireRequestId(requestId: string): GatewayValidationError | null {
  * Mutating calls require non-blank CSRF token and idempotency key.
  * The logger receives only coarse metadata (path, status, event type, error code).
  */
-export function createOperatorClient(options: OperatorClientOptions): OperatorClient {
+export function createOperatorClient(options: OperatorClientOptions): OperatorClient & OperatorDispatchClient {
   const {fetch: fetchImpl, createEventStream, logger} = options
 
   // -------------------------------------------------------------------------

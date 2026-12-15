@@ -158,13 +158,16 @@ const dispatchRefusals = new Map([
   ['unknown', 'The workflow request was not accepted.'],
 ])
 
-const PRIOR_UNCERTAIN_COPY = 'An earlier attempt may already have started this workflow.'
+const RETRY_CONFIRM_COPY =
+  'Retrying may start a second workflow run. Check GitHub Actions for the earlier attempt first. Retry anyway?'
 
 // A lost reply or github-unavailable can mean GitHub already started the run.
 // Only a 400 is safe to retry automatically, once, with a fresh CSRF token.
-async function submitWorkflow(client, repo, task, idempotencyKey) {
+// isCurrent is checked before each POST so a torn-down page sends nothing new.
+async function submitWorkflow(client, repo, task, idempotencyKey, isCurrent) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const csrf = await client.refreshCsrf()
+    if (!isCurrent()) return {kind: 'cancelled'}
     if (!csrf.success) return {kind: 'session-unavailable', message: 'Could not refresh your session. Try again.'}
     const result = await client.dispatchWorkflow({repo, task, idempotencyKey, csrfToken: csrf.data.csrfToken})
     if (result.success) {
@@ -813,7 +816,11 @@ export async function initOperatorLaunch(opts) {
     const prompt = form?.querySelector('textarea[name="prompt"]')
     const submit = form?.querySelector('[type="submit"]')
     if (prompt !== null && prompt !== undefined) prompt.disabled = policyUnavailable
-    if (submit !== null && submit !== undefined) submit.disabled = policyUnavailable || isPromptTooLong(prompt?.value ?? '')
+    // Launch stays disabled until this init's submit listener is attached.
+    if (submit !== null && submit !== undefined) {
+      submit.disabled = policyUnavailable || isPromptTooLong(prompt?.value ?? '') ||
+        _launchListenerGeneration !== myGeneration || (_launching && _launchingGeneration === myGeneration)
+    }
   }
   await refreshRepos()
   if (isInitStale(abortController, myGeneration)) return
@@ -879,7 +886,6 @@ export async function initOperatorLaunch(opts) {
     launchForm.addEventListener('reset', () => {
       _heldLaunch = null
     }, {signal: listenerController.signal})
-    syncPromptState()
 
     launchForm.addEventListener('submit', async event => {
       event.preventDefault()
@@ -931,6 +937,16 @@ export async function initOperatorLaunch(opts) {
         return
       }
 
+      const workflowId = `${repo}\n${prompt.trim()}`
+      if (
+        workflow && _workflowKeys.get(workflowId)?.uncertain === true &&
+        // eslint-disable-next-line no-alert -- a blocking acknowledgement of the duplicate-run risk
+        globalThis.confirm?.(RETRY_CONFIRM_COPY) !== true
+      ) {
+        _launching = false
+        return
+      }
+
       // Clear previous error
       if (launchError !== null) {
         launchError.textContent = ''
@@ -941,7 +957,6 @@ export async function initOperatorLaunch(opts) {
       syncPromptState()
 
       // Reuse the held key when this is a repeat of the same repo and prompt; otherwise mint one.
-      const workflowId = `${repo}\n${prompt.trim()}`
       const workflowEntry = workflow ? takeWorkflowKey(workflowId) : null
       const priorUncertain = workflowEntry?.uncertain === true
       let idempotencyKey
@@ -962,13 +977,13 @@ export async function initOperatorLaunch(opts) {
       let outcome
       try {
         outcome = workflow
-          ? await submitWorkflow(client, repo, prompt, idempotencyKey)
+          ? await submitWorkflow(client, repo, prompt, idempotencyKey, () => !isInitStale(abortController, myGeneration))
           : await submitLaunch(client, {repo, prompt}, idempotencyKey)
       } catch {
         // Unexpected throw (e.g. mintIdempotencyKey or submitLaunch itself throws) —
         // set generic failure copy so the form is never stuck.
         if (workflowEntry) settleWorkflowKey(workflowId, workflowEntry, undefined, false)
-        if (launchError !== null) {
+        if (launchError !== null && !isInitStale(abortController, myGeneration)) {
           launchError.textContent = 'Launch failed. Please try again.'
           launchError.hidden = false
         }
@@ -981,15 +996,18 @@ export async function initOperatorLaunch(opts) {
         if (_launchingGeneration === myGeneration) {
           _launching = false
           _launchingGeneration = null
+        }
+        // A torn-down page's controls belong to the next init.
+        if (!isInitStale(abortController, myGeneration)) {
           if (modes) modes.disabled = false
           if (workflow) {
             if (promptEl) promptEl.disabled = policyUnavailable
             if (repoSelectEl) repoSelectEl.disabled = false
             if (submitBtn) submitBtn.textContent = 'Launch'
           }
+          // The prompt may have grown past the limit while in flight, so the button is recomputed, not enabled.
+          syncPromptState()
         }
-        // The prompt may have grown past the limit while in flight, so the button is recomputed, not enabled.
-        syncPromptState()
       }
 
       // A definitive answer ends the submission, so its key is released. An indeterminate failure and a
@@ -1018,13 +1036,21 @@ export async function initOperatorLaunch(opts) {
             launchForm.reset()
             _heldLaunch = held
           }
-          launchForm.dispatchEvent(new CustomEvent('workflow-result', {detail: {repo, accepted}}))
-        } else if (launchError) {
-          const message = outcome.kind === 'rate-limited'
-            ? 'Workflow rate limit reached (3 per minute, 10 per hour). Try again later.'
-            : outcome.message
-          launchError.textContent = priorUncertain ? `${message} ${PRIOR_UNCERTAIN_COPY}` : message
-          launchError.hidden = false
+          launchForm.dispatchEvent(new CustomEvent('workflow-result', {
+            detail: priorUncertain ? {repo, accepted, priorUncertain} : {repo, accepted},
+          }))
+        } else {
+          if (launchError) {
+            const message = outcome.kind === 'rate-limited'
+              ? 'Workflow rate limit reached (3 per minute, 10 per hour). Try again later.'
+              : outcome.message
+            launchError.textContent = message
+            launchError.hidden = false
+          }
+          // The earlier attempt is still unresolved, so its warning stays.
+          if (priorUncertain) {
+            launchForm.dispatchEvent(new CustomEvent('workflow-result', {detail: {repo, accepted: false, priorUncertain}}))
+          }
         }
         return
       }
@@ -1237,6 +1263,8 @@ export async function initOperatorLaunch(opts) {
         launchError.hidden = false
       }
     }, {signal: listenerController.signal})
+    // Enabled only now that submit is handled here.
+    syncPromptState()
   }
 }
 
@@ -1269,6 +1297,9 @@ export function resetLaunchState() {
     _launchListenerController.abort()
     _launchListenerController = null
     _launchListenerGeneration = -1
+    // Nothing handles a submit until the next init attaches its listener.
+    const submit = globalThis.document?.querySelector('#launch-form [type="submit"]')
+    if (submit) submit.disabled = true
   }
   // Close the launch-created stream handle to prevent leaked connections/timers.
   if (_launchStreamHandle !== null) {

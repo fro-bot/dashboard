@@ -77,9 +77,6 @@ function makeFakeOperatorClient(
     refreshCsrf: () => {
       throw new Error('refreshCsrf must not be called during page render')
     },
-    dispatchWorkflow: () => {
-      throw new Error('Unexpected dispatch')
-    },
     launchRun: () => {
       throw new Error('launchRun must not be called during page render')
     },

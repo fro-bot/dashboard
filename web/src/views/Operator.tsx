@@ -109,7 +109,7 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
   onRuntimeStateChangeRef.current = onRuntimeStateChange
 
   const [isLaunchOpen, setIsLaunchOpen] = useState(false)
-  const [workflowResult, setWorkflowResult] = useState<{repo: string; accepted: boolean} | null>(null)
+  const [workflowResult, setWorkflowResult] = useState<{repo: string; accepted: boolean; priorUncertain?: boolean} | null>(null)
   const triggerBtnRef = useRef<HTMLButtonElement>(null)
   const drawerRef = useRef<HTMLDivElement>(null)
   const formRef = useRef<HTMLFormElement>(null)
@@ -490,7 +490,8 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
                   data-policy-detail={LISTING_FAILURE_COPY['policy-unavailable'].detail}
                 />
 
-                <form id="launch-form" ref={formRef} className="operator-form" onSubmit={() => setWorkflowResult(null)}>
+                {/* The runtime owns submit; this stops a native GET carrying the prompt before it attaches. */}
+                <form id="launch-form" ref={formRef} className="operator-form" onSubmit={e => e.preventDefault()}>
                   <fieldset id="launch-mode" className="operator-launch-mode">
                     <legend className="operator-label">Run type</legend>
                     <label><input type="radio" name="mode" value="gateway" defaultChecked /> Gateway</label>
@@ -528,7 +529,9 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
                   <div id="dispatch-status" role="status">
                     {workflowResult && (
                       <>
-                        {workflowResult.accepted ? 'Workflow accepted. ' : 'Delivery uncertain. Check GitHub Actions before retrying. '}
+                        {workflowResult.priorUncertain === true
+                          ? `${workflowResult.accepted ? 'Retry accepted. ' : ''}The earlier request is still unconfirmed and may have started a run. Check GitHub Actions. `
+                          : workflowResult.accepted ? 'Workflow accepted. ' : 'Delivery uncertain. Check GitHub Actions before retrying. '}
                         <a
                           href={`https://github.com/${workflowResult.repo.split('/').map(encodeURIComponent).join('/')}/actions`}
                           target="_blank"
@@ -539,9 +542,11 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
                       </>
                     )}
                   </div>
+                  {/* Enabled by the runtime once its submit handler is attached. */}
                   <button
                     type="submit"
                     className="operator-primary-action operator-submit-btn"
+                    disabled
                   >
                     Launch
                   </button>

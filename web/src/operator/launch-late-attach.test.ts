@@ -87,10 +87,10 @@ describe('launch resolving after teardown', () => {
         expect(button.disabled).toBe(true)
       },
       teardown: () => launchModule?.resetLaunchState(),
+      /** Answer the POST, then wait one task turn: the in-memory reply settles in promise callbacks. */
       settle: async (response: Response) => {
         settlers.shift()?.(response)
-        // The finally of the submit handler re-enables Launch; everything after it ran by then.
-        await vi.waitFor(() => expect(button.disabled).toBe(false))
+        await new Promise(resolve => setTimeout(resolve, 0))
       },
     }
   }
@@ -105,6 +105,7 @@ describe('launch resolving after teardown', () => {
 
     await m.settle(jsonResponse(202, {runId: 'run-late-001'}))
 
+    expect(m.button.disabled).toBe(true)
     expect(m.onRunLaunched).not.toHaveBeenCalled()
     expect(m.initOperatorStream).not.toHaveBeenCalled()
     expect(m.launchSuccess).not.toHaveBeenCalled()
@@ -118,6 +119,7 @@ describe('launch resolving after teardown', () => {
 
     await m.settle(jsonResponse(500, {}))
 
+    expect(m.button.disabled).toBe(true)
     expect(m.error.hidden).toBe(true)
     expect(m.error.textContent).toBe('')
   })
@@ -128,6 +130,7 @@ describe('launch resolving after teardown', () => {
 
     await m.settle(jsonResponse(202, {runId: 'run-live-001'}))
 
+    expect(m.button.disabled).toBe(false)
     expect(m.onRunLaunched).toHaveBeenCalledTimes(1)
     expect(m.onRunLaunched.mock.calls[0]?.[0]).toBe('run-live-001')
     expect(m.launchSuccess).toHaveBeenCalledTimes(1)
@@ -138,11 +141,14 @@ describe('launch resolving after teardown', () => {
     await m.submit()
     m.teardown()
     await m.settle(jsonResponse(202, {runId: 'run-late-002'}))
+    expect(m.button.disabled).toBe(true)
 
     await m.remount()
+    expect(m.button.disabled).toBe(false)
     await m.submit('second prompt')
     await m.settle(jsonResponse(202, {runId: 'run-second-001'}))
 
+    expect(m.button.disabled).toBe(false)
     expect(m.onRunLaunched).toHaveBeenCalledTimes(1)
     expect(m.onRunLaunched.mock.calls[0]?.[0]).toBe('run-second-001')
   })
