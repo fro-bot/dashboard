@@ -951,6 +951,32 @@
   gap: var(--space-3);
 }
 
+.operator-launch-mode label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--space-10);
+  margin-right: var(--space-4);
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+#workflow-access,
+#dispatch-status {
+  font-size: var(--text-body-sm);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+#dispatch-status:empty {
+  display: none;
+}
+
+#dispatch-status a {
+  color: var(--color-accent);
+  text-decoration: underline;
+}
+
 .operator-launch-error {
   font-size: var(--text-body-sm);
   color: var(--color-error);

@@ -4324,3 +4324,16 @@ describe('wait reason fixture scenarios — production artifacts carry no scenar
     }
   })
 })
+
+it('simulates workflow acceptance only for fixture repositories', async () => {
+  const app = await buildFixtureTestApp({fixtureHarnessEnabled: true, bindHost: '127.0.0.1'})
+  const post = async (repo: string) => app.request(`${FIXTURE_OPERATOR_PREFIX}/dispatch`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json', 'x-csrf-token': 'fixture-csrf-placeholder'},
+    body: JSON.stringify({repo, task: 'check', idempotencyKey: 'key'}),
+  })
+  const response = await post('fixture-org/fixture-repo')
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({outcome: {outcome: 'accepted', owner: 'fixture-org', repo: 'fixture-repo'}})
+  expect((await post('other/repo')).status).toBe(404)
+})

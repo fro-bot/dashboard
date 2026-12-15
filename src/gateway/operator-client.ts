@@ -18,7 +18,7 @@
 import type {Logger} from '../logger.ts'
 import type {Result} from '../result.ts'
 import type {PermissionReply} from './operator-contract/approval.ts'
-import type {OperatorCsrfToken, OperatorDecisionState, OperatorSessionInfo, OperatorWebStatus, PushSubscriptionMetadata, RepoSummary, RunStreamFrame, VapidKeyResponse} from './operator-contract/index.ts'
+import type {OperatorCsrfToken, OperatorDecisionState, OperatorDispatchOutcome, OperatorDispatchRequest, OperatorSessionInfo, OperatorWebStatus, PushSubscriptionMetadata, RepoSummary, RunStreamFrame, VapidKeyResponse} from './operator-contract/index.ts'
 import {err, ok} from '../result.ts'
 import {parseOperatorCsrfToken, parseOperatorSessionInfo, parsePushSubscriptionListResponse, parseRepoSummaryList, parseVapidKeyResponse} from './operator-contract/index.ts'
 
@@ -42,6 +42,9 @@ export type ApprovalDecisionState = OperatorDecisionState
 
 /** Canonical session response shape. expiresAt is ms-since-epoch (number). */
 export type SessionDto = OperatorSessionInfo
+
+type DispatchRequest = Required<OperatorDispatchRequest> & {readonly csrfToken: string}
+type DispatchResult = Result<OperatorDispatchOutcome['outcome'] | 'unknown', GatewayClientError>
 
 /** Canonical CSRF token response shape. Field is csrfToken (not token). */
 export type CsrfDto = OperatorCsrfToken
@@ -225,6 +228,7 @@ export interface OperatorClient {
   readonly refreshCsrf: () => Promise<Result<CsrfDto, GatewayClientError>>
   readonly listRepos: () => Promise<Result<RepoSummary[], GatewayClientError>>
   readonly launchRun: (req: LaunchRunRequest) => Promise<Result<LaunchRunResponse, GatewayClientError>>
+  readonly dispatchWorkflow: (req: DispatchRequest) => Promise<DispatchResult>
   readonly getRunSnapshot: (runId: string) => Promise<Result<RunSnapshotDto, GatewayClientError>>
   readonly connectRunStream: (
     runId: string,
@@ -575,6 +579,42 @@ export function createOperatorClient(options: OperatorClientOptions): OperatorCl
     )
   }
 
+  async function dispatchWorkflow({repo, task, csrfToken, idempotencyKey}: DispatchRequest): Promise<DispatchResult> {
+    const guard = requireCsrf(csrfToken) ?? requireIdempotencyKey(idempotencyKey)
+    if (guard !== null) return err(guard)
+    const route = '/operator/dispatch'
+    const result = await fetchJson<unknown>(route, route, {
+      method: 'POST',
+      redirect: 'error',
+      headers: {'content-type': 'application/json', 'x-csrf-token': csrfToken},
+      body: JSON.stringify({repo, task, idempotencyKey}),
+    })
+    if (!result.success) return result
+    const body = result.data
+    const detail = body !== null && typeof body === 'object' && 'outcome' in body ? body.outcome : null
+    if (detail !== null && typeof detail === 'object' && 'outcome' in detail && typeof detail.outcome === 'string' &&
+      detail.outcome !== '') {
+      switch (detail.outcome) {
+        case 'accepted':
+          if (!('owner' in detail && 'repo' in detail && typeof detail.owner === 'string' && typeof detail.repo === 'string' &&
+            `${detail.owner}/${detail.repo}`.toLowerCase() === repo.toLowerCase())) break
+          return ok(detail.outcome)
+        case 'invalid-task':
+        case 'app-not-installed':
+        case 'missing-actions-permission':
+        case 'missing-permissions':
+        case 'repo-not-found':
+        case 'workflow-not-found':
+        case 'dispatch-rejected':
+        case 'github-unavailable':
+          return ok(detail.outcome)
+        default:
+          return ok('unknown')
+      }
+    }
+    return err({kind: 'protocol', message: 'Invalid workflow dispatch response'})
+  }
+
   async function getRunSnapshot(runId: string): Promise<Result<RunSnapshotDto, GatewayClientError>> {
     const runIdErr = requireRunId(runId)
     if (runIdErr !== null) return err(runIdErr)
@@ -807,6 +847,7 @@ export function createOperatorClient(options: OperatorClientOptions): OperatorCl
     refreshCsrf,
     listRepos,
     launchRun,
+    dispatchWorkflow,
     getRunSnapshot,
     connectRunStream,
     listRunApprovals,

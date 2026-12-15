@@ -129,14 +129,15 @@ export declare function buildLaunchClient(opts?: {
     | {readonly success: true; readonly data: readonly {readonly owner: string; readonly repo: string; readonly channelName?: string}[]}
     | {readonly success: false; readonly error: {readonly kind: 'policy-unavailable'} | {readonly kind: 'http'; readonly status: number} | {readonly kind: 'network' | 'protocol'; readonly message: string}}
   >
-  readonly launchRun: (req: {
+  readonly launchRun: LaunchClient['launchRun']
+  readonly dispatchWorkflow: (req: {
     readonly repo: string
-    readonly prompt: string
+    readonly task: string
     readonly csrfToken: string
     readonly idempotencyKey: string
   }) => Promise<
-    | {readonly success: true; readonly data: {readonly runId: string}}
-    | {readonly success: false; readonly error: {readonly kind: string; readonly status?: number; readonly message?: string; readonly reason?: string; readonly code?: string}}
+    | {readonly success: true; readonly data: string}
+    | {readonly success: false; readonly error: {readonly kind: string; readonly status?: number}}
   >
 }
 

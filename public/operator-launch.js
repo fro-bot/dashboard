@@ -147,6 +147,42 @@ function failureOutcome(error) {
   return isIndeterminate ? {kind: 'failure', indeterminate: true} : {kind: 'failure'}
 }
 
+const dispatchRefusals = new Map([
+  ['invalid-task', 'The workflow refused this task. Edit the prompt and try again.'],
+  ['app-not-installed', 'The GitHub App is not installed for this repository.'],
+  ['missing-actions-permission', 'The GitHub App needs permission to run Actions.'],
+  ['missing-permissions', 'The GitHub App lacks required repository permissions.'],
+  ['repo-not-found', 'Repository not found.'],
+  ['workflow-not-found', 'Workflow not found.'],
+  ['dispatch-rejected', 'GitHub rejected the workflow request.'],
+  ['unknown', 'The workflow request was not accepted.'],
+])
+
+const PRIOR_UNCERTAIN_COPY = 'An earlier attempt may already have started this workflow.'
+
+// A lost reply or github-unavailable can mean GitHub already started the run.
+// Only a 400 is safe to retry automatically, once, with a fresh CSRF token.
+async function submitWorkflow(client, repo, task, idempotencyKey) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const csrf = await client.refreshCsrf()
+    if (!csrf.success) return {kind: 'session-unavailable', message: 'Could not refresh your session. Try again.'}
+    const result = await client.dispatchWorkflow({repo, task, idempotencyKey, csrfToken: csrf.data.csrfToken})
+    if (result.success) {
+      if (result.data === 'accepted') return {kind: 'dispatched'}
+      const message = dispatchRefusals.get(result.data)
+      return message ? {kind: 'refused', message} : {kind: 'uncertain'}
+    }
+    const {status} = result.error
+    if (status === 400) continue
+    if (status === 404) return {kind: 'refused', message: 'Workflow dispatch is unavailable.'}
+    if (status === 429) return {kind: 'rate-limited'}
+    if (status === 401 || status === 403) return {kind: 'session-unavailable', message: 'Session unavailable. Sign in again.'}
+    if (status === 413) return {kind: 'refused', message: 'Request too large. Shorten the prompt.'}
+    return {kind: 'uncertain'}
+  }
+  return {kind: 'refused', message: 'The gateway rejected the workflow request.'}
+}
+
 /**
  * Submit a launch request through the injected client.
  *
@@ -387,6 +423,36 @@ export function buildLaunchClient(opts) {
       }
     },
 
+    async dispatchWorkflow({repo, task, csrfToken, idempotencyKey}) {
+      if (!csrfToken?.trim() || !idempotencyKey?.trim()) return {success: false, error: {kind: 'validation'}}
+      try {
+        return await withDeadline(async signal => {
+          const res = await browserFetch(`${endpointBase}/dispatch`, {
+            method: 'POST',
+            headers: {'content-type': 'application/json', 'x-csrf-token': csrfToken},
+            body: JSON.stringify({repo, task, idempotencyKey}),
+            signal,
+          })
+          if (res.status !== 200) return {success: false, error: {kind: 'http', status: res.status}}
+          const detail = (await res.json())?.outcome
+          const tag = detail?.outcome
+          if (tag === 'accepted') {
+            if (typeof detail.owner === 'string' && typeof detail.repo === 'string' &&
+              `${detail.owner}/${detail.repo}`.toLowerCase() === repo.toLowerCase()) {
+              return {success: true, data: tag}
+            }
+          } else if (dispatchRefusals.has(tag) || tag === 'github-unavailable') {
+            return {success: true, data: tag}
+          } else if (typeof tag === 'string' && tag !== '') {
+            return {success: true, data: 'unknown'}
+          }
+          return {success: false, error: {kind: 'protocol'}}
+        })
+      } catch {
+        return {success: false, error: {kind: 'network'}}
+      }
+    },
+
     async launchRun(req) {
       if (!req.csrfToken || req.csrfToken.trim() === '') {
         return {success: false, error: {kind: 'validation', code: 'missing_csrf', message: 'CSRF token required'}}
@@ -501,6 +567,44 @@ let _launchingGeneration = null
 // teardown, a remount and a sign-out, and resetLaunchState() leaves it alone. It is released on any
 // definitive answer (compared by key, so a stale submit releases only its own) and on a form reset.
 let _heldLaunch = null
+
+// Workflow dispatch keys, by repo and trimmed task (the gateway's identity), kept apart from _heldLaunch
+// so a gateway launch, another workflow or a form reset cannot drop them. An entry marked uncertain stays
+// until an accepted reply, and a later refusal or 429 does not release it. Once no request using an entry
+// is in flight, a timer drops it after the gateway's 10-minute idempotency window.
+const WORKFLOW_KEY_WINDOW_MS = 10 * 60_000
+const _workflowKeys = new Map()
+
+function takeWorkflowKey(id) {
+  let entry = _workflowKeys.get(id)
+  if (!entry) {
+    entry = {idempotencyKey: mintIdempotencyKey(), uncertain: false, pending: 0, timer: undefined}
+    _workflowKeys.set(id, entry)
+  }
+  clearTimeout(entry.timer)
+  entry.pending++
+  return entry
+}
+
+// outcome is undefined when the submit threw. A stale acceptance counts as uncertain, so a remount dedupes
+// to it. A refusal does not release a key another request is still using.
+function settleWorkflowKey(id, entry, outcome, isStale) {
+  entry.pending--
+  if (outcome?.kind === 'uncertain' || (outcome?.kind === 'dispatched' && isStale)) entry.uncertain = true
+  const released = outcome?.kind === 'dispatched'
+    ? !isStale
+    : outcome !== undefined && !entry.uncertain && outcome.kind !== 'rate-limited' && entry.pending === 0
+  if (released) releaseWorkflowKey(id, entry)
+  else if (entry.pending === 0 && _workflowKeys.get(id) === entry) {
+    entry.timer = setTimeout(() => releaseWorkflowKey(id, entry), WORKFLOW_KEY_WINDOW_MS)
+  }
+}
+
+// Compared by entry, so an expired or late reply cannot drop a newer key for the same task.
+function releaseWorkflowKey(id, entry) {
+  clearTimeout(entry.timer)
+  if (_workflowKeys.get(id) === entry) _workflowKeys.delete(id)
+}
 
 /**
  * Returns true if the given init is no longer the active init.
@@ -736,7 +840,11 @@ export async function initOperatorLaunch(opts) {
 
     const promptEl = launchForm.querySelector('textarea[name="prompt"]')
     const promptStatusEl = launchForm.querySelector('#launch-prompt-status')
+    const modes = launchForm.querySelector('#launch-mode')
     const submitBtn = launchForm.querySelector('[type="submit"]')
+    // A torn-down workflow submit can leave these as it set them.
+    if (modes) modes.disabled = false
+    if (submitBtn) submitBtn.textContent = 'Launch'
 
     // The one reader of the prompt: the untrimmed textarea value. It is what is counted, sent and
     // seeded; emptiness is the only check that trims.
@@ -793,6 +901,7 @@ export async function initOperatorLaunch(opts) {
 
       // Pre-fetch validation: empty prompt
       const formData = new FormData(launchForm)
+      const workflow = formData.get('mode') === 'workflow'
       if (prompt.trim() === '') {
         _launching = false
         if (launchError !== null) {
@@ -832,17 +941,33 @@ export async function initOperatorLaunch(opts) {
       syncPromptState()
 
       // Reuse the held key when this is a repeat of the same repo and prompt; otherwise mint one.
-      const held = _heldLaunch
-      const isRepeat = held !== null && held.repo === repo && held.prompt === prompt
-      const idempotencyKey = isRepeat ? held.idempotencyKey : mintIdempotencyKey()
-      _heldLaunch = {repo, prompt, idempotencyKey}
+      const workflowId = `${repo}\n${prompt.trim()}`
+      const workflowEntry = workflow ? takeWorkflowKey(workflowId) : null
+      const priorUncertain = workflowEntry?.uncertain === true
+      let idempotencyKey
+      if (workflowEntry) idempotencyKey = workflowEntry.idempotencyKey
+      else {
+        const held = _heldLaunch
+        const isRepeat = held !== null && held.repo === repo && held.prompt === prompt
+        idempotencyKey = isRepeat ? held.idempotencyKey : mintIdempotencyKey()
+        _heldLaunch = {repo, prompt, idempotencyKey}
+      }
+      if (modes) modes.disabled = true
+      if (workflow) {
+        if (promptEl) promptEl.disabled = true
+        if (repoSelectEl) repoSelectEl.disabled = true
+        if (submitBtn) submitBtn.textContent = 'Requesting workflow…'
+      }
 
       let outcome
       try {
-        outcome = await submitLaunch(client, {repo, prompt}, idempotencyKey)
+        outcome = workflow
+          ? await submitWorkflow(client, repo, prompt, idempotencyKey)
+          : await submitLaunch(client, {repo, prompt}, idempotencyKey)
       } catch {
         // Unexpected throw (e.g. mintIdempotencyKey or submitLaunch itself throws) —
         // set generic failure copy so the form is never stuck.
+        if (workflowEntry) settleWorkflowKey(workflowId, workflowEntry, undefined, false)
         if (launchError !== null) {
           launchError.textContent = 'Launch failed. Please try again.'
           launchError.hidden = false
@@ -856,6 +981,12 @@ export async function initOperatorLaunch(opts) {
         if (_launchingGeneration === myGeneration) {
           _launching = false
           _launchingGeneration = null
+          if (modes) modes.disabled = false
+          if (workflow) {
+            if (promptEl) promptEl.disabled = policyUnavailable
+            if (repoSelectEl) repoSelectEl.disabled = false
+            if (submitBtn) submitBtn.textContent = 'Launch'
+          }
         }
         // The prompt may have grown past the limit while in flight, so the button is recomputed, not enabled.
         syncPromptState()
@@ -866,16 +997,37 @@ export async function initOperatorLaunch(opts) {
       // for it, so the operator may click again, and the same repo and prompt then dedupes to the run
       // that exists. The key is compared so a stale submit cannot release a newer submit's key.
       const isStale = isInitStale(abortController, myGeneration)
+      if (workflowEntry) settleWorkflowKey(workflowId, workflowEntry, outcome, isStale)
       const keepsKey =
         outcome.kind === 'rate-limited' ||
         (outcome.kind === 'failure' && outcome.indeterminate === true) ||
         (outcome.kind === 'launched' && isStale)
-      if (!keepsKey && _heldLaunch?.idempotencyKey === idempotencyKey) _heldLaunch = null
+      if (!workflow && !keepsKey && _heldLaunch?.idempotencyKey === idempotencyKey) _heldLaunch = null
 
       // Guard: the lock is released above either way. If a reset or newer init superseded this one
       // while the launch was in flight, this page no longer owns the card, the stream, the hash or
       // the form, so none of the outcome handling below runs.
       if (isStale) return
+
+      if (workflow) {
+        if (outcome.kind === 'dispatched' || outcome.kind === 'uncertain') {
+          const accepted = outcome.kind === 'dispatched'
+          if (accepted) {
+            // This reset is not the operator's, so a held gateway key survives it.
+            const held = _heldLaunch
+            launchForm.reset()
+            _heldLaunch = held
+          }
+          launchForm.dispatchEvent(new CustomEvent('workflow-result', {detail: {repo, accepted}}))
+        } else if (launchError) {
+          const message = outcome.kind === 'rate-limited'
+            ? 'Workflow rate limit reached (3 per minute, 10 per hour). Try again later.'
+            : outcome.message
+          launchError.textContent = priorUncertain ? `${message} ${PRIOR_UNCERTAIN_COPY}` : message
+          launchError.hidden = false
+        }
+        return
+      }
 
       if (outcome.kind === 'launched') {
         const {runId} = outcome

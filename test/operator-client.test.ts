@@ -17,7 +17,7 @@ import type {
   OperatorClientOptions,
   RunStreamEvent,
 } from '../src/gateway/operator-client.ts'
-import {describe, expect, it} from 'vitest'
+import {describe, expect, it, vi} from 'vitest'
 import {createOperatorClient, validateOperatorPath} from '../src/gateway/operator-client.ts'
 
 // ---------------------------------------------------------------------------
@@ -3352,5 +3352,62 @@ describe('unsubscribePush', () => {
         expect(ctx.route).toBe('/operator/push/subscriptions/unsubscribe')
       }
     }
+  })
+})
+
+describe('dispatchWorkflow', () => {
+  const req = {repo: 'owner/repo', task: 'fix it', csrfToken: 'token', idempotencyKey: 'key'}
+
+  it('posts only dispatch fields and returns the outcome, not a gateway run', async () => {
+    const fetch = vi.fn(async (_path: string, _init?: RequestInit) => Response.json({outcome: {outcome: 'accepted', owner: 'owner', repo: 'repo'}}))
+    const client = createOperatorClient({fetch, createEventStream: makeEventStream([])})
+    expect(await client.dispatchWorkflow(req)).toEqual({success: true, data: 'accepted'})
+    const [path, init] = fetch.mock.calls[0] ?? []
+    expect(path).toBe('/operator/dispatch')
+    expect(init).toMatchObject({method: 'POST', redirect: 'error', headers: {'x-csrf-token': 'token'}})
+    expect(JSON.parse(String(init?.body))).toEqual({repo: req.repo, task: req.task, idempotencyKey: 'key'})
+  })
+
+  it('rejects missing guards before I/O and malformed acceptance after it', async () => {
+    const fetch = vi.fn(makeOkFetch({outcome: {outcome: 'accepted'}}, 200))
+    const client = createOperatorClient({fetch, createEventStream: makeEventStream([])})
+    for (const field of ['csrfToken', 'idempotencyKey']) {
+      expect((await client.dispatchWorkflow({...req, [field]: ' '})).success).toBe(false)
+    }
+    expect(fetch).not.toHaveBeenCalled()
+    expect(await client.dispatchWorkflow(req)).toMatchObject({success: false, error: {kind: 'protocol'}})
+  })
+
+  it('returns a recognized refusal as data', async () => {
+    const client = createOperatorClient({fetch: makeOkFetch({outcome: {outcome: 'dispatch-rejected', owner: 'owner', repo: 'repo'}}), createEventStream: makeEventStream([])})
+    expect(await client.dispatchWorkflow(req)).toEqual({success: true, data: 'dispatch-rejected'})
+  })
+
+  it('returns HTTP errors as errors', async () => {
+    const client = createOperatorClient({fetch: makeErrorFetch(429), createEventStream: makeEventStream([])})
+    expect(await client.dispatchWorkflow(req)).toMatchObject({success: false, error: {kind: 'http', status: 429}})
+  })
+
+  it('rejects an acceptance for a different repo', async () => {
+    const client = createOperatorClient({fetch: makeOkFetch({outcome: {outcome: 'accepted', owner: 'owner', repo: 'other'}}), createEventStream: makeEventStream([])})
+    expect(await client.dispatchWorkflow(req)).toMatchObject({success: false, error: {kind: 'protocol'}})
+  })
+
+  it('returns an unrecognized outcome as a non-accepted unknown', async () => {
+    const client = createOperatorClient({fetch: makeOkFetch({outcome: {outcome: 'future-refusal', owner: 'owner', repo: 'repo'}}), createEventStream: makeEventStream([])})
+    expect(await client.dispatchWorkflow(req)).toEqual({success: true, data: 'unknown'})
+  })
+
+  it.each([
+    {outcome: {outcome: ''}},
+    {outcome: {outcome: 7}},
+    {outcome: {}},
+    {outcome: 'accepted'},
+    {outcome: null},
+    {},
+    null,
+  ])('rejects malformed dispatch envelope %j', async body => {
+    const client = createOperatorClient({fetch: makeOkFetch(body), createEventStream: makeEventStream([])})
+    expect(await client.dispatchWorkflow(req)).toMatchObject({success: false, error: {kind: 'protocol'}})
   })
 })

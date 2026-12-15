@@ -1,4 +1,4 @@
-import {fireEvent, render, screen} from '@testing-library/react'
+import {fireEvent, render, screen, waitFor} from '@testing-library/react'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {Operator} from './Operator.tsx'
 import type {OperatorState} from '../operator/state.ts'
@@ -1012,5 +1012,127 @@ describe('Operator — stream and status announcement hooks', () => {
     expect(announcer).toHaveClass('sr-only')
     expect(announcer).toBeEmptyDOMElement()
     expect(document.querySelector('[data-role="run-index"]')?.contains(announcer)).toBe(true)
+  })
+})
+
+describe('Operator — workflow dispatch', () => {
+  // The runtime imports these at runtime; launch resolves to the real public module.
+  const STREAM = '/static/operator-stream.js?manual=1'
+  const RUN_INDEX = '/static/operator-run-index.js?manual=1'
+  const LAUNCH = '/static/operator-launch.js?manual=1'
+  const initOperatorStream = vi.fn()
+  let dispatchReply: () => Promise<Response>
+  let launchModule: typeof import('../../../public/operator-launch.js') | undefined
+  const wire: {url: string; init: RequestInit}[] = []
+
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}})
+
+  beforeEach(async () => {
+    wire.length = 0
+    initOperatorStream.mockClear()
+    dispatchReply = async () => json(200, {outcome: {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'}})
+    vi.doMock(STREAM, () => ({
+      initOperatorStream,
+      takeUsableFinishedRun: vi.fn(() => undefined),
+      pruneFinishedRuns: vi.fn(),
+      clearFinishedRuns: vi.fn(),
+      resetOutputView: vi.fn(),
+    }))
+    vi.doMock(RUN_INDEX, () => ({
+      initOperatorRunIndex: vi.fn(async () => 'empty'),
+      refreshOperatorRunIndex: vi.fn(async () => false),
+      resetRunIndexState: vi.fn(),
+      markRunStreamAttached: vi.fn(),
+      markCardExpandedForLaunch: vi.fn(),
+      setPromptRenderer: vi.fn(),
+    }))
+    vi.doMock(LAUNCH, async () => {
+      launchModule = await import('../../../public/operator-launch.js')
+      return launchModule
+    })
+    // A fresh launch module per test: its held key and init generation are module state.
+    vi.resetModules()
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+      wire.push({url, init})
+      if (url.endsWith('/session/csrf')) return json(200, {csrfToken: 'tok'})
+      if (url.endsWith('/repos')) return json(200, [{owner: 'fro-bot', repo: 'agent'}])
+      if (url.endsWith('/dispatch')) return dispatchReply()
+      return json(404, {})
+    }))
+    // An earlier ready-state test's runtime failed to import the stream module, and the module runner
+    // hands that cached failure to the next import of it. Take it here so the runtime gets the mock.
+    await import(/* @vite-ignore */ STREAM).catch(() => undefined)
+  })
+
+  afterEach(() => {
+    launchModule?.resetLaunchState()
+    launchModule = undefined
+    vi.doUnmock(STREAM)
+    vi.doUnmock(RUN_INDEX)
+    vi.doUnmock(LAUNCH)
+    vi.unstubAllGlobals()
+  })
+
+  async function openWorkflowDrawer(prompt: string) {
+    render(<Operator state="ready" />)
+    await waitFor(() => expect(document.querySelector('#launch-repo-select')).not.toBeNull())
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    expect(screen.getByRole('radio', {name: 'Gateway'})).toBeChecked()
+    expect(screen.getByRole('radio', {name: 'Workflow'})).toHaveAccessibleDescription(/repository’s credentials/)
+    fireEvent.click(screen.getByRole('radio', {name: 'Workflow'}))
+    fireEvent.input(screen.getByRole('textbox', {name: 'Prompt'}), {target: {value: prompt}})
+    const submit = document.querySelector('#launch-form [type="submit"]') as HTMLButtonElement
+    submit.focus()
+    fireEvent.submit(document.querySelector('#launch-form') as HTMLFormElement)
+    return submit
+  }
+
+  it('dispatches a workflow over the wire and links the repository Actions page without a card or stream', async () => {
+    await openWorkflowDrawer('fix the flaky test')
+
+    const link = await screen.findByRole('link', {name: 'View fro-bot/agent runs'})
+    expect(link).toHaveAttribute('href', 'https://github.com/fro-bot/agent/actions')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(screen.getByText(/Workflow accepted/)).toBeVisible()
+    expect(screen.getByTestId('launch-drawer')).toBeVisible()
+
+    const sent = wire.filter(call => call.url.endsWith('/dispatch'))
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.url).toBe('/operator/dispatch')
+    expect((sent[0]?.init.headers as Record<string, string>)['x-csrf-token']).toBe('tok')
+    const body = JSON.parse(String(sent[0]?.init.body)) as Record<string, unknown>
+    expect(body).toEqual({repo: 'fro-bot/agent', task: 'fix the flaky test', idempotencyKey: expect.any(String)})
+    expect(wire.some(call => call.url.endsWith('/runs'))).toBe(false)
+    expect(initOperatorStream).not.toHaveBeenCalled()
+    expect(document.querySelector('[data-testid="run-card"]')).toBeNull()
+  })
+
+  it('keeps keyboard focus in the drawer while a workflow request is in flight', async () => {
+    let settle: (response: Response) => void = () => {}
+    dispatchReply = () => new Promise<Response>(resolve => { settle = resolve })
+    const submit = await openWorkflowDrawer('long task')
+    const close = screen.getByTestId('close-drawer-btn')
+    await waitFor(() => expect(submit).toBeDisabled())
+    expect(screen.getByRole('radio', {name: 'Workflow'})).toBeDisabled()
+    expect(screen.getByRole('textbox', {name: 'Prompt'})).toBeDisabled()
+
+    // Focus sits on the now-disabled submit button; Tab must land on an enabled drawer control.
+    fireEvent.keyDown(document.body, {key: 'Tab'})
+    expect(document.activeElement).toBe(close)
+
+    // Close is the only enabled control, so Tab and Shift+Tab both stay on it.
+    expect(fireEvent.keyDown(close, {key: 'Tab'})).toBe(false)
+    expect(document.activeElement).toBe(close)
+    expect(fireEvent.keyDown(close, {key: 'Tab', shiftKey: true})).toBe(false)
+    expect(document.activeElement).toBe(close)
+
+    // Reopening mid-request skips the disabled controls and focuses Close.
+    fireEvent.click(close)
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    expect(document.activeElement).toBe(close)
+
+    settle(json(200, {outcome: {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'}}))
+    await waitFor(() => expect(submit).toBeEnabled())
   })
 })

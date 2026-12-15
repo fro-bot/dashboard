@@ -109,6 +109,7 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
   onRuntimeStateChangeRef.current = onRuntimeStateChange
 
   const [isLaunchOpen, setIsLaunchOpen] = useState(false)
+  const [workflowResult, setWorkflowResult] = useState<{repo: string; accepted: boolean} | null>(null)
   const triggerBtnRef = useRef<HTMLButtonElement>(null)
   const drawerRef = useRef<HTMLDivElement>(null)
   const formRef = useRef<HTMLFormElement>(null)
@@ -121,59 +122,48 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
     triggerBtnRef.current?.focus()
   }
 
-  // Escape to close drawer
+  // Escape closes the drawer; Tab is trapped in it. The trap listens on the window: once an in-flight
+  // request disables the focused submit button, key events no longer reach the drawer.
   useEffect(() => {
     if (!isLaunchOpen) return
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         closeDrawer()
+        return
+      }
+      if (e.key !== 'Tab') return
+      const container = drawerRef.current
+      if (!container) return
+      // :disabled also matches the controls of a disabled fieldset.
+      const focusables = Array.from(container.querySelectorAll<HTMLElement>(
+        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+      )).filter(el => !el.matches(':disabled') && el.closest('[hidden]') === null)
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      const active = document.activeElement as HTMLElement | null
+      const outside = active === null || !focusables.includes(active)
+      if (!first || !last || outside || active === (e.shiftKey ? first : last)) {
+        e.preventDefault()
+        ;(e.shiftKey ? last : first)?.focus()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [isLaunchOpen])
 
-  // Focus the first interactive element or input inside drawer when opened
+  // Focus the first enabled control inside the drawer when opened, else Close: a pending request
+  // disables the form, and :disabled also matches the controls of a disabled fieldset.
   useEffect(() => {
     if (isLaunchOpen) {
       const container = drawerRef.current
       if (container) {
-        const first = container.querySelector<HTMLElement>(
-          'select, textarea, button:not([data-testid="close-drawer-btn"])'
-        )
-        if (first) {
-          first.focus()
-        } else {
-          container.querySelector<HTMLElement>('#launch-prompt')?.focus()
-        }
+        const first = Array.from(container.querySelectorAll<HTMLElement>(
+          'input, select, textarea, button:not([data-testid="close-drawer-btn"])'
+        )).find(el => !el.matches(':disabled') && el.closest('[hidden]') === null)
+        ;(first ?? container.querySelector<HTMLElement>('[data-testid="close-drawer-btn"]'))?.focus()
       }
     }
   }, [isLaunchOpen])
-
-  // Handle focus trapping in the drawer
-  const handleDrawerKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key !== 'Tab') return
-    const container = drawerRef.current
-    if (!container) return
-    const focusables = Array.from(container.querySelectorAll<HTMLElement>(
-      'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-    ))
-    if (focusables.length === 0) return
-    const first = focusables[0]
-    const last = focusables[focusables.length - 1]
-    if (!first || !last) return
-    if (e.shiftKey) {
-      if (document.activeElement === first) {
-        last.focus()
-        e.preventDefault()
-      }
-    } else {
-      if (document.activeElement === last) {
-        first.focus()
-        e.preventDefault()
-      }
-    }
-  }
 
   // Handle successful launch (close drawer & focus new card)
   useEffect(() => {
@@ -199,8 +189,16 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
         }
       }, 50)
     }
+    const handleWorkflow = (event: Event) => {
+      if (event instanceof CustomEvent) setWorkflowResult(event.detail)
+    }
+    form.addEventListener('workflow-result', handleWorkflow)
     form.addEventListener('launch-success', handleSuccess)
-    return () => form.removeEventListener('launch-success', handleSuccess)
+    return () => {
+      form.removeEventListener('workflow-result', handleWorkflow)
+      form.removeEventListener('launch-success', handleSuccess)
+      setWorkflowResult(null)
+    }
   }, [state])
 
   useEffect(() => {
@@ -421,7 +419,6 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
             ref={drawerRef}
             data-testid="launch-drawer"
             className={`operator-drawer-container ${isLaunchOpen ? 'open' : ''}`}
-            onKeyDown={handleDrawerKeyDown}
             style={{ display: isLaunchOpen ? 'block' : 'none' }}
           >
             {/* Backdrop */}
@@ -493,7 +490,15 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
                   data-policy-detail={LISTING_FAILURE_COPY['policy-unavailable'].detail}
                 />
 
-                <form id="launch-form" ref={formRef} className="operator-form">
+                <form id="launch-form" ref={formRef} className="operator-form" onSubmit={() => setWorkflowResult(null)}>
+                  <fieldset id="launch-mode" className="operator-launch-mode">
+                    <legend className="operator-label">Run type</legend>
+                    <label><input type="radio" name="mode" value="gateway" defaultChecked /> Gateway</label>
+                    <label><input type="radio" name="mode" value="workflow" aria-describedby="workflow-access" /> Workflow</label>
+                    <p id="workflow-access">
+                      Workflow uses the repository’s credentials. It can push a branch and open a pull request. Follow it in GitHub Actions.
+                    </p>
+                  </fieldset>
                   <label
                     htmlFor="launch-prompt"
                     className="operator-label"
@@ -520,6 +525,20 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
                     hidden
                     className="operator-launch-error"
                   />
+                  <div id="dispatch-status" role="status">
+                    {workflowResult && (
+                      <>
+                        {workflowResult.accepted ? 'Workflow accepted. ' : 'Delivery uncertain. Check GitHub Actions before retrying. '}
+                        <a
+                          href={`https://github.com/${workflowResult.repo.split('/').map(encodeURIComponent).join('/')}/actions`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          View {workflowResult.repo} runs
+                        </a>
+                      </>
+                    )}
+                  </div>
                   <button
                     type="submit"
                     className="operator-primary-action operator-submit-btn"
