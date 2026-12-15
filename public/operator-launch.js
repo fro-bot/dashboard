@@ -571,42 +571,44 @@ let _launchingGeneration = null
 // definitive answer (compared by key, so a stale submit releases only its own) and on a form reset.
 let _heldLaunch = null
 
-// Workflow dispatch keys, by repo and trimmed task (the gateway's identity), kept apart from _heldLaunch
-// so a gateway launch, another workflow or a form reset cannot drop them. An entry marked uncertain stays
-// until an accepted reply, and a later refusal or 429 does not release it. Once no request using an entry
-// is in flight, a timer drops it after the gateway's 10-minute idempotency window.
+// Workflow requests by a SHA-256 of repo and trimmed task (the gateway's identity), so no prompt text is
+// kept. One request per identity runs at a time, across mounts. An unresolved attempt stays marked until an
+// accepted reply, and every retry of it needs confirmation. Its key lasts the gateway's 10-minute
+// idempotency window after the last reply; a later retry mints a new key and still needs confirmation.
 const WORKFLOW_KEY_WINDOW_MS = 10 * 60_000
 const _workflowKeys = new Map()
 
+async function workflowIdentity(repo, task) {
+  const bytes = new TextEncoder().encode(`${repo}\n${task.trim()}`)
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes))
+  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
 function takeWorkflowKey(id) {
-  let entry = _workflowKeys.get(id)
-  if (!entry) {
-    entry = {idempotencyKey: mintIdempotencyKey(), uncertain: false, pending: 0, timer: undefined}
-    _workflowKeys.set(id, entry)
-  }
+  const entry = _workflowKeys.get(id) ?? {idempotencyKey: null, uncertain: false, pending: false, timer: undefined}
+  _workflowKeys.set(id, entry)
   clearTimeout(entry.timer)
-  entry.pending++
+  entry.idempotencyKey ??= mintIdempotencyKey()
+  entry.pending = true
   return entry
 }
 
-// outcome is undefined when the submit threw. A stale acceptance counts as uncertain, so a remount dedupes
-// to it. A refusal does not release a key another request is still using.
+// outcome is undefined when the submit threw. A stale acceptance counts as uncertain: this page never
+// showed it, so a retry still needs confirmation.
 function settleWorkflowKey(id, entry, outcome, isStale) {
-  entry.pending--
+  entry.pending = false
   if (outcome?.kind === 'uncertain' || (outcome?.kind === 'dispatched' && isStale)) entry.uncertain = true
   const released = outcome?.kind === 'dispatched'
     ? !isStale
-    : outcome !== undefined && !entry.uncertain && outcome.kind !== 'rate-limited' && entry.pending === 0
-  if (released) releaseWorkflowKey(id, entry)
-  else if (entry.pending === 0 && _workflowKeys.get(id) === entry) {
-    entry.timer = setTimeout(() => releaseWorkflowKey(id, entry), WORKFLOW_KEY_WINDOW_MS)
+    : outcome !== undefined && !entry.uncertain && outcome.kind !== 'rate-limited'
+  if (released) {
+    _workflowKeys.delete(id)
+    return
   }
-}
-
-// Compared by entry, so an expired or late reply cannot drop a newer key for the same task.
-function releaseWorkflowKey(id, entry) {
-  clearTimeout(entry.timer)
-  if (_workflowKeys.get(id) === entry) _workflowKeys.delete(id)
+  entry.timer = setTimeout(() => {
+    entry.idempotencyKey = null
+    if (!entry.uncertain) _workflowKeys.delete(id)
+  }, WORKFLOW_KEY_WINDOW_MS)
 }
 
 /**
@@ -937,14 +939,31 @@ export async function initOperatorLaunch(opts) {
         return
       }
 
-      const workflowId = `${repo}\n${prompt.trim()}`
-      if (
-        workflow && _workflowKeys.get(workflowId)?.uncertain === true &&
+      // From here to takeWorkflowKey runs without an await, so no other submit can claim the identity
+      // between the checks and the request.
+      let workflowId = null
+      let priorUncertain = false
+      if (workflow) {
+        workflowId = await workflowIdentity(repo, prompt).catch(() => null)
+        if (isInitStale(abortController, myGeneration)) return
+        const held = workflowId === null ? undefined : _workflowKeys.get(workflowId)
+        const blocked = workflowId === null
+          ? 'Launch failed. Please try again.'
+          : held?.pending === true ? 'This workflow request is still in progress.' : null
+        if (blocked !== null) {
+          _launching = false
+          if (launchError !== null) {
+            launchError.textContent = blocked
+            launchError.hidden = false
+          }
+          return
+        }
+        priorUncertain = held?.uncertain === true
         // eslint-disable-next-line no-alert -- a blocking acknowledgement of the duplicate-run risk
-        globalThis.confirm?.(RETRY_CONFIRM_COPY) !== true
-      ) {
-        _launching = false
-        return
+        if (priorUncertain && globalThis.confirm?.(RETRY_CONFIRM_COPY) !== true) {
+          _launching = false
+          return
+        }
       }
 
       // Clear previous error
@@ -958,7 +977,7 @@ export async function initOperatorLaunch(opts) {
 
       // Reuse the held key when this is a repeat of the same repo and prompt; otherwise mint one.
       const workflowEntry = workflow ? takeWorkflowKey(workflowId) : null
-      const priorUncertain = workflowEntry?.uncertain === true
+      if (workflow) launchForm.dispatchEvent(new CustomEvent('workflow-start', {detail: {priorUncertain}}))
       let idempotencyKey
       if (workflowEntry) idempotencyKey = workflowEntry.idempotencyKey
       else {

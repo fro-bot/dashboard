@@ -47,6 +47,7 @@ describe('launch idempotency key', () => {
     vi.useRealTimers()
     vi.doUnmock(STREAM_SPECIFIER)
     vi.unstubAllGlobals()
+    vi.restoreAllMocks()
   })
 
   /** Mount over a `/runs` handler that gets the 1-based attempt number; two repos are on offer. */
@@ -69,6 +70,8 @@ describe('launch idempotency key', () => {
     const dispatches: RequestInit[] = []
     let csrfCalls = 0
     vi.stubGlobal('confirm', vi.fn(() => true))
+    // Node's SHA-256 settles on the thread pool, outside the fake clock; an identity digest settles at once.
+    vi.spyOn(globalThis.crypto.subtle, 'digest').mockImplementation(async (_, data) => (data as Uint8Array).slice().buffer)
     vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
       if (input.endsWith('/session/csrf')) return csrf(++csrfCalls)
       if (input.endsWith('/repos')) {
@@ -106,6 +109,8 @@ describe('launch idempotency key', () => {
     const textarea = document.querySelector<HTMLTextAreaElement>('#launch-prompt') as HTMLTextAreaElement
     const results: unknown[] = []
     form.addEventListener('workflow-result', event => results.push((event as CustomEvent).detail))
+    const starts: unknown[] = []
+    form.addEventListener('workflow-start', event => starts.push((event as CustomEvent).detail))
     const timeoutMs = launchModule.LAUNCH_FETCH_TIMEOUT_MS
 
     const flush = async () => {
@@ -115,6 +120,7 @@ describe('launch idempotency key', () => {
       sent,
       dispatches,
       results,
+      starts,
       form,
       textarea,
       remount: async () => {
@@ -282,6 +288,7 @@ describe('launch idempotency key', () => {
     expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(calls)
     expect(m.form.textContent).toBe(error)
     expect(m.results).toEqual(results)
+    expect(m.starts).toEqual([{priorUncertain: false}, {priorUncertain: true}])
     expect(m.form.querySelector('button')?.disabled).toBe(false)
     await m.submit()
     expect(m.dispatches).toHaveLength(3)
@@ -312,6 +319,7 @@ describe('launch idempotency key', () => {
     await m.submit()
     expect(new Set(keysOf(m.sent)).size).toBe(2)
     expect(globalThis.confirm).not.toHaveBeenCalled()
+    expect(m.starts).toEqual([{priorUncertain: false}, {priorUncertain: false}])
   })
 
   it('expires an idle uncertain key 10 minutes after its last reply, not after minting', async () => {
@@ -330,7 +338,14 @@ describe('launch idempotency key', () => {
     expect(vi.getTimerCount()).toBe(1)
     await vi.advanceTimersByTimeAsync(10 * 60_000)
     expect(vi.getTimerCount()).toBe(0)
+    const calls = vi.mocked(globalThis.fetch).mock.calls.length
+    vi.mocked(globalThis.confirm).mockReturnValueOnce(false)
     await m.submit()
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(calls)
+    expect(m.starts).toHaveLength(3)
+    await m.submit()
+    expect(globalThis.confirm).toHaveBeenCalledTimes(4)
+    expect(m.starts.at(-1)).toEqual({priorUncertain: true})
     expect(new Set(keysOf(m.sent)).size).toBe(2)
   })
 
@@ -376,11 +391,10 @@ describe('launch idempotency key', () => {
   })
 
   it.each([
-    ['accepted', 'refused'],
-    ['accepted', 'refresh failure'],
-    ['lost', 'refused'],
-    ['lost', 'refresh failure'],
-  ] as const)('a stale %s reply after a remount retry that got a %s stays reusable', async (stale, retry) => {
+    ['accepted', jsonResponse(200, accepted)],
+    ['github-unavailable', jsonResponse(200, {outcome: {outcome: 'github-unavailable'}})],
+    ['lost', undefined],
+  ] as const)('a remount cannot resend a pending workflow, and its stale %s reply needs confirmation', async (_, stale) => {
     let answerStale: (response: Response) => void = () => {}
     let loseStale: (error: Error) => void = () => {}
     const m = await mount(attempt => {
@@ -390,7 +404,6 @@ describe('launch idempotency key', () => {
           loseStale = reject
         })
       }
-      if (attempt === 2 && retry === 'refused') return jsonResponse(200, {outcome: {outcome: 'workflow-not-found'}})
       return jsonResponse(200, accepted)
     })
     workflow().checked = true
@@ -398,17 +411,27 @@ describe('launch idempotency key', () => {
     launchModule?.resetLaunchState()
     await m.remount()
     expect(m.form.querySelector('button')?.textContent).toBe('Launch')
-    if (retry === 'refresh failure') vi.mocked(globalThis.fetch).mockRejectedValueOnce(new Error('offline'))
+    const calls = vi.mocked(globalThis.fetch).mock.calls.length
     await m.submit()
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(calls)
+    expect(m.form.textContent).toContain('This workflow request is still in progress.')
+    expect(m.starts).toEqual([{priorUncertain: false}])
 
-    if (stale === 'accepted') answerStale(jsonResponse(200, accepted))
-    else loseStale(new Error('lost'))
+    if (stale === undefined) loseStale(new Error('lost'))
+    else answerStale(stale)
     await vi.advanceTimersByTimeAsync(0)
+    expect(m.results).toEqual([])
+    vi.mocked(globalThis.confirm).mockReturnValueOnce(false)
+    await m.submit()
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(calls)
+    expect(m.starts).toHaveLength(1)
     await m.submit()
 
+    expect(globalThis.confirm).toHaveBeenCalledTimes(2)
+    expect(m.starts.at(-1)).toEqual({priorUncertain: true})
     expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: true, priorUncertain: true})
     expect(new Set(keysOf(m.sent)).size).toBe(1)
-    expect(m.sent).toHaveLength(m.dispatches.length)
+    expect(m.sent).toHaveLength(2)
     expect((m.form.querySelector('#launch-mode') as HTMLFieldSetElement).disabled).toBe(false)
   })
 
@@ -474,6 +497,7 @@ describe('launch idempotency key', () => {
     await m.submit('a prompt')
     expect(new Set(keysOf(m.sent)).size).toBe(1)
     expect(m.dispatches.map(request => JSON.parse(String(request.body)).task)).toEqual(['  a prompt\n', 'a prompt'])
+    expect(vi.mocked(globalThis.crypto.subtle.digest).mock.calls.map(([algorithm]) => algorithm)).toEqual(['SHA-256', 'SHA-256'])
   })
 
   it('sends the key in the JSON body, outside fixture mode, and in the header', async () => {

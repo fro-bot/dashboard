@@ -192,9 +192,15 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
     const handleWorkflow = (event: Event) => {
       if (event instanceof CustomEvent) setWorkflowResult(event.detail)
     }
+    // A fresh request clears the last result; a retry of an unresolved one keeps its warning and link.
+    const handleWorkflowStart = (event: Event) => {
+      if (event instanceof CustomEvent && event.detail?.priorUncertain !== true) setWorkflowResult(null)
+    }
+    form.addEventListener('workflow-start', handleWorkflowStart)
     form.addEventListener('workflow-result', handleWorkflow)
     form.addEventListener('launch-success', handleSuccess)
     return () => {
+      form.removeEventListener('workflow-start', handleWorkflowStart)
       form.removeEventListener('workflow-result', handleWorkflow)
       form.removeEventListener('launch-success', handleSuccess)
       setWorkflowResult(null)

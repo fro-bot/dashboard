@@ -5,6 +5,8 @@ import type {OperatorState} from '../operator/state.ts'
 import {navigateToGatewaySignIn} from '../operator/sign-in-recovery.ts'
 
 vi.mock('../operator/sign-in-recovery.ts', () => ({
+  clearGatewaySignInRedirectGuard: vi.fn(),
+  maybeAutoRedirectToGatewaySignIn: vi.fn(),
   navigateToGatewaySignIn: vi.fn(),
 }))
 
@@ -1052,7 +1054,14 @@ describe('Operator — workflow dispatch', () => {
       setPromptRenderer: vi.fn(),
     }))
     vi.doMock(LAUNCH, async () => {
-      launchModule = await import('../../../public/operator-launch.js')
+      // Imported by file path, the module has no ?manual=1 and would auto-start on import. A loading
+      // document defers that to a DOMContentLoaded that never comes, so only the runtime initializes it.
+      const readyState = vi.spyOn(document, 'readyState', 'get').mockReturnValue('loading')
+      try {
+        launchModule = await import('../../../public/operator-launch.js')
+      } finally {
+        readyState.mockRestore()
+      }
       return launchModule
     })
     // A fresh launch module per test: its held key and init generation are module state.
@@ -1113,12 +1122,19 @@ describe('Operator — workflow dispatch', () => {
   })
 
   it('cancels a submit before the runtime is ready, so the prompt never reaches the URL', async () => {
-    let ready: () => void = () => {}
-    runIndexInit = () => new Promise(resolve => { ready = () => resolve('empty') })
+    let release: (outcome: string) => void = () => {}
+    const gate = new Promise<string>(resolve => { release = resolve })
+    let reached = false
+    runIndexInit = () => {
+      reached = true
+      return gate
+    }
     const before = window.location.href
     render(<Operator state="ready" />)
     fireEvent.click(screen.getByTestId('launch-trigger-btn'))
     const submit = document.querySelector('#launch-form [type="submit"]') as HTMLButtonElement
+    // The runtime is mid-init, held before the launch module attaches its submit handler.
+    await waitFor(() => expect(reached).toBe(true))
     expect(submit).toBeDisabled()
 
     fireEvent.input(screen.getByRole('textbox', {name: 'Prompt'}), {target: {value: 'secret prompt'}})
@@ -1126,8 +1142,29 @@ describe('Operator — workflow dispatch', () => {
     expect(window.location.href).toBe(before)
     expect(wire.some(call => call.url.endsWith('/dispatch') || call.url.endsWith('/runs'))).toBe(false)
 
-    ready()
+    release('empty')
     await waitFor(() => expect(submit).toBeEnabled())
+  })
+
+  it('clears an earlier success when a different workflow request is refused', async () => {
+    const replies = [
+      {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'},
+      {outcome: 'invalid-task'},
+    ]
+    dispatchReply = async () => json(200, {outcome: replies.shift()})
+    const submit = await openWorkflowDrawer('first task')
+    await screen.findByText(/Workflow accepted/)
+
+    // The accepted dispatch resets the form, so Workflow is chosen again for the next request.
+    await waitFor(() => expect(submit).toBeEnabled())
+    fireEvent.click(screen.getByRole('radio', {name: 'Workflow'}))
+    fireEvent.input(screen.getByRole('textbox', {name: 'Prompt'}), {target: {value: 'second task'}})
+    fireEvent.submit(document.querySelector('#launch-form') as HTMLFormElement)
+
+    await waitFor(() => expect(document.querySelector('#launch-error')).toBeVisible())
+    expect(document.querySelector('#launch-error')).toHaveTextContent(/refused this task/)
+    expect(screen.queryByText(/Workflow accepted/)).toBeNull()
+    expect(screen.queryByRole('link', {name: 'View fro-bot/agent runs'})).toBeNull()
   })
 
   it('keeps the uncertain warning and Actions link through cancelled, refused and accepted retries', async () => {
@@ -1151,13 +1188,14 @@ describe('Operator — workflow dispatch', () => {
     // Cancelled retry: no request, warning stays.
     await waitFor(() => expect(submit).toBeEnabled())
     fireEvent.submit(form())
-    expect(confirm).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     expect(posts()).toBe(1)
     expect(screen.getByText(/Delivery uncertain/)).toBeVisible()
     expect(link()).toBeVisible()
 
     // Confirmed retry refused: the refusal is a launch error, the earlier request is still unconfirmed.
     fireEvent.submit(form())
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
     await waitFor(() => expect(posts()).toBe(2))
     await waitFor(() => expect(document.querySelector('#launch-error')).toBeVisible())
     expect(document.querySelector('#launch-error')).toHaveTextContent(/refused this task/)
