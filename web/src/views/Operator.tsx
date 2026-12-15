@@ -249,6 +249,27 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
     }
   }, [state, fixtureMode, fixtureEndpointBase, fixtureSessionId])
 
+  // One status region: inside the open drawer, else above Recent Runs, so a result that settles while
+  // the drawer is closed stays visible.
+  const dispatchStatus = (
+    <div id="dispatch-status" role="status" className={isLaunchOpen ? undefined : 'operator-dispatch-status-runs'}>
+      {workflowResult && (
+        <>
+          {workflowResult.priorUncertain === true
+            ? `${workflowResult.accepted ? 'Retry accepted. ' : ''}The earlier request is still unconfirmed and may have started a run. Check GitHub Actions. `
+            : workflowResult.accepted ? 'Workflow accepted. ' : 'Delivery uncertain. Check GitHub Actions before retrying. '}
+          <a
+            href={`https://github.com/${workflowResult.repo.split('/').map(encodeURIComponent).join('/')}/actions`}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            View {workflowResult.repo} runs
+          </a>
+        </>
+      )}
+    </div>
+  )
+
   return (
     <div data-testid="operator-shell" data-state={state} {...(fixtureMode === true ? {'data-fixture-mode': 'true'} : {})}>
       {fixtureMode === true && (
@@ -320,6 +341,7 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
           ref={contentRef}
           data-testid="operator-content"
         >
+          {!isLaunchOpen && dispatchStatus}
           <section
             data-testid="recent-runs-section"
             data-role="run-index"
@@ -539,22 +561,7 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
                     hidden
                     className="operator-launch-error"
                   />
-                  <div id="dispatch-status" role="status">
-                    {workflowResult && (
-                      <>
-                        {workflowResult.priorUncertain === true
-                          ? `${workflowResult.accepted ? 'Retry accepted. ' : ''}The earlier request is still unconfirmed and may have started a run. Check GitHub Actions. `
-                          : workflowResult.accepted ? 'Workflow accepted. ' : 'Delivery uncertain. Check GitHub Actions before retrying. '}
-                        <a
-                          href={`https://github.com/${workflowResult.repo.split('/').map(encodeURIComponent).join('/')}/actions`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          View {workflowResult.repo} runs
-                        </a>
-                      </>
-                    )}
-                  </div>
+                  {isLaunchOpen && dispatchStatus}
                   {/* Enabled by the runtime once its submit handler is attached. */}
                   <button
                     type="submit"

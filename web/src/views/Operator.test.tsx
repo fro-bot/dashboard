@@ -889,6 +889,34 @@ describe('Operator — drawer close is unified across close button, backdrop, an
   })
 })
 
+describe('Operator — drawer across auth expiry', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('releases Tab during auth-required and keeps the drawer closed after recovery', async () => {
+    const runtimeModule = await import('../operator/runtime.ts')
+    vi.spyOn(runtimeModule, 'createOperatorRuntime').mockImplementation(() => ({isMounted: true, cleanup: vi.fn()}))
+    const {rerender} = render(<Operator state="ready" />)
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    expect(screen.getByTestId('launch-drawer')).toHaveStyle({display: 'block'})
+
+    rerender(<Operator state="auth-required" />)
+    const signIn = screen.getByRole('button', {name: 'Sign in with GitHub'})
+    signIn.focus()
+    expect(fireEvent.keyDown(signIn, {key: 'Tab'})).toBe(true)
+    expect(fireEvent.keyDown(signIn, {key: 'Tab', shiftKey: true})).toBe(true)
+    expect(document.activeElement).toBe(signIn)
+
+    rerender(<Operator state="ready" />)
+    expect(screen.getByTestId('launch-drawer')).toHaveStyle({display: 'none'})
+    const trigger = screen.getByTestId('launch-trigger-btn')
+    trigger.focus()
+    expect(fireEvent.keyDown(trigger, {key: 'Tab'})).toBe(true)
+    expect(document.activeElement).toBe(trigger)
+  })
+})
+
 describe('Operator — post-launch focus-steal guard', () => {
   it('moves focus to the new run card when focus was still on the submit button at launch success', async () => {
     const {act} = await import('react')
@@ -1211,6 +1239,42 @@ describe('Operator — workflow dispatch', () => {
     expect(screen.getByText(/earlier request is still unconfirmed/i)).toBeVisible()
     expect(screen.queryByText(/^Workflow accepted/)).toBeNull()
     expect(link()).toBeVisible()
+  })
+
+  it('shows a workflow result that settled while hidden on Runs, without opening the drawer or moving focus', async () => {
+    let settle: (response: Response) => void = () => {}
+    const pending = new Promise<Response>(resolve => { settle = resolve })
+    dispatchReply = () => pending
+    const {rerender} = render(<Operator state="ready" />)
+    await waitFor(() => expect(document.querySelector('#launch-repo-select')).not.toBeNull())
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    fireEvent.click(screen.getByRole('radio', {name: 'Workflow'}))
+    fireEvent.input(screen.getByRole('textbox', {name: 'Prompt'}), {target: {value: 'background task'}})
+    const submit = document.querySelector('#launch-form [type="submit"]') as HTMLButtonElement
+    fireEvent.submit(document.querySelector('#launch-form') as HTMLFormElement)
+    await waitFor(() => expect(wire.some(call => call.url.endsWith('/dispatch'))).toBe(true))
+
+    // Another view shows: the drawer closes while the request is still pending.
+    rerender(<Operator state="ready" isActive={false} />)
+    const drawer = screen.getByTestId('launch-drawer')
+    expect(drawer).toHaveStyle({display: 'none'})
+    settle(json(200, {outcome: {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'}}))
+    await waitFor(() => expect(submit).toBeEnabled())
+
+    const focused = document.activeElement
+    rerender(<Operator state="ready" />)
+    const link = screen.getByRole('link', {name: 'View fro-bot/agent runs'})
+    expect(link).toBeVisible()
+    expect(drawer.contains(link)).toBe(false)
+    expect(screen.getByText(/Workflow accepted/)).toBeVisible()
+    expect(drawer).toHaveStyle({display: 'none'})
+    expect(document.activeElement).toBe(focused)
+    expect(document.querySelectorAll('#dispatch-status')).toHaveLength(1)
+
+    // Reopening moves the one status region back into the drawer.
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    expect(drawer.contains(screen.getByRole('link', {name: 'View fro-bot/agent runs'}))).toBe(true)
+    expect(document.querySelectorAll('#dispatch-status')).toHaveLength(1)
   })
 
   it('keeps keyboard focus in the drawer while a workflow request is in flight', async () => {

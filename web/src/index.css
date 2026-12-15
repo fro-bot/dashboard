@@ -972,6 +972,10 @@
   display: none;
 }
 
+.operator-dispatch-status-runs {
+  margin-bottom: var(--space-4);
+}
+
 #dispatch-status a {
   color: var(--color-accent);
   text-decoration: underline;
