@@ -606,6 +606,19 @@ export function buildFixtureHarnessRouter(): Hono {
     return res
   })
 
+  // No run or stream is created for workflow dispatches.
+  router.post('/dispatch', async c => {
+    c.header('Cache-Control', 'no-store')
+    const body: unknown = await c.req.json().catch(() => null)
+    if (c.req.header('x-csrf-token') !== FIXTURE_CSRF.csrfToken || body === null || typeof body !== 'object' ||
+      !('task' in body) || typeof body.task !== 'string' || !body.task.trim() ||
+      !('idempotencyKey' in body) || typeof body.idempotencyKey !== 'string' || !body.idempotencyKey.trim() ||
+      !('repo' in body)) return c.json({error: 'bad request'}, 400)
+    const bound = FIXTURE_REPOS.find(item => `${item.owner}/${item.repo}` === body.repo)
+    if (!bound) return c.json({error: 'not-found'}, 404)
+    return c.json({outcome: {outcome: 'accepted', ...bound}})
+  })
+
   // POST /runs — synthetic launch. Binds runId to fixtureSessionId for ownership checks.
   router.post('/runs', async c => {
     let body: unknown

@@ -171,6 +171,7 @@ export default function App() {
           fixtureMode={fixtureState?.fixtureMode}
           fixtureEndpointBase={fixtureState?.fixtureEndpointBase}
           fixtureSessionId={fixtureState?.fixtureSessionId}
+          isActive={currentView === 'operator'}
         />
       </div>
       

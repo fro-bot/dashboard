@@ -115,8 +115,10 @@ describe('sign-out while a launch is in flight', () => {
 
     mounted.signOut()
     answerLaunch(jsonResponse(202, {runId: 'run-signout-001'}))
-    await vi.waitFor(() => expect(button.disabled).toBe(false))
+    // One task turn: the in-memory reply settles the submit handler in promise callbacks.
+    await new Promise(resolve => setTimeout(resolve, 0))
 
+    expect(button.disabled).toBe(true)
     expect(document.querySelector('[data-optimistic]')).toBeNull()
     expect(document.querySelector('[data-role="run-index-list"]')?.children).toHaveLength(0)
     expect(mounted.initOperatorStream).not.toHaveBeenCalled()

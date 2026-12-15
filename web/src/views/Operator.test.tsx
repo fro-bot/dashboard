@@ -1,10 +1,12 @@
-import {fireEvent, render, screen} from '@testing-library/react'
+import {fireEvent, render, screen, waitFor} from '@testing-library/react'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {Operator} from './Operator.tsx'
 import type {OperatorState} from '../operator/state.ts'
 import {navigateToGatewaySignIn} from '../operator/sign-in-recovery.ts'
 
 vi.mock('../operator/sign-in-recovery.ts', () => ({
+  clearGatewaySignInRedirectGuard: vi.fn(),
+  maybeAutoRedirectToGatewaySignIn: vi.fn(),
   navigateToGatewaySignIn: vi.fn(),
 }))
 
@@ -887,6 +889,34 @@ describe('Operator — drawer close is unified across close button, backdrop, an
   })
 })
 
+describe('Operator — drawer across auth expiry', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('releases Tab during auth-required and keeps the drawer closed after recovery', async () => {
+    const runtimeModule = await import('../operator/runtime.ts')
+    vi.spyOn(runtimeModule, 'createOperatorRuntime').mockImplementation(() => ({isMounted: true, cleanup: vi.fn()}))
+    const {rerender} = render(<Operator state="ready" />)
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    expect(screen.getByTestId('launch-drawer')).toHaveStyle({display: 'block'})
+
+    rerender(<Operator state="auth-required" />)
+    const signIn = screen.getByRole('button', {name: 'Sign in with GitHub'})
+    signIn.focus()
+    expect(fireEvent.keyDown(signIn, {key: 'Tab'})).toBe(true)
+    expect(fireEvent.keyDown(signIn, {key: 'Tab', shiftKey: true})).toBe(true)
+    expect(document.activeElement).toBe(signIn)
+
+    rerender(<Operator state="ready" />)
+    expect(screen.getByTestId('launch-drawer')).toHaveStyle({display: 'none'})
+    const trigger = screen.getByTestId('launch-trigger-btn')
+    trigger.focus()
+    expect(fireEvent.keyDown(trigger, {key: 'Tab'})).toBe(true)
+    expect(document.activeElement).toBe(trigger)
+  })
+})
+
 describe('Operator — post-launch focus-steal guard', () => {
   it('moves focus to the new run card when focus was still on the submit button at launch success', async () => {
     const {act} = await import('react')
@@ -902,6 +932,8 @@ describe('Operator — post-launch focus-steal guard', () => {
 
     const form = document.querySelector('#launch-form') as HTMLFormElement
     const submitBtn = form.querySelector('[type="submit"]') as HTMLButtonElement
+    // The runtime enables the button once attached; there is no runtime here.
+    submitBtn.disabled = false
     submitBtn.focus()
     expect(document.activeElement).toBe(submitBtn)
 
@@ -1012,5 +1044,264 @@ describe('Operator — stream and status announcement hooks', () => {
     expect(announcer).toHaveClass('sr-only')
     expect(announcer).toBeEmptyDOMElement()
     expect(document.querySelector('[data-role="run-index"]')?.contains(announcer)).toBe(true)
+  })
+})
+
+describe('Operator — workflow dispatch', () => {
+  // The runtime imports these at runtime; launch resolves to the real public module.
+  const STREAM = '/static/operator-stream.js?manual=1'
+  const RUN_INDEX = '/static/operator-run-index.js?manual=1'
+  const LAUNCH = '/static/operator-launch.js?manual=1'
+  const initOperatorStream = vi.fn()
+  let dispatchReply: () => Promise<Response>
+  let runIndexInit: () => Promise<string>
+  let launchModule: typeof import('../../../public/operator-launch.js') | undefined
+  const wire: {url: string; init: RequestInit}[] = []
+
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}})
+
+  beforeEach(async () => {
+    wire.length = 0
+    initOperatorStream.mockClear()
+    dispatchReply = async () => json(200, {outcome: {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'}})
+    runIndexInit = async () => 'empty'
+    vi.doMock(STREAM, () => ({
+      initOperatorStream,
+      takeUsableFinishedRun: vi.fn(() => undefined),
+      pruneFinishedRuns: vi.fn(),
+      clearFinishedRuns: vi.fn(),
+      resetOutputView: vi.fn(),
+    }))
+    vi.doMock(RUN_INDEX, () => ({
+      initOperatorRunIndex: vi.fn(() => runIndexInit()),
+      refreshOperatorRunIndex: vi.fn(async () => false),
+      resetRunIndexState: vi.fn(),
+      markRunStreamAttached: vi.fn(),
+      markCardExpandedForLaunch: vi.fn(),
+      setPromptRenderer: vi.fn(),
+    }))
+    vi.doMock(LAUNCH, async () => {
+      // Imported by file path, the module has no ?manual=1 and would auto-start on import. A loading
+      // document defers that to a DOMContentLoaded that never comes, so only the runtime initializes it.
+      const readyState = vi.spyOn(document, 'readyState', 'get').mockReturnValue('loading')
+      try {
+        launchModule = await import('../../../public/operator-launch.js')
+      } finally {
+        readyState.mockRestore()
+      }
+      return launchModule
+    })
+    // A fresh launch module per test: its held key and init generation are module state.
+    vi.resetModules()
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+      wire.push({url, init})
+      if (url.endsWith('/session/csrf')) return json(200, {csrfToken: 'tok'})
+      if (url.endsWith('/repos')) return json(200, [{owner: 'fro-bot', repo: 'agent'}])
+      if (url.endsWith('/dispatch')) return dispatchReply()
+      return json(404, {})
+    }))
+    // An earlier ready-state test's runtime failed to import the stream module, and the module runner
+    // hands that cached failure to the next import of it. Take it here so the runtime gets the mock.
+    await import(/* @vite-ignore */ STREAM).catch(() => undefined)
+  })
+
+  afterEach(() => {
+    launchModule?.resetLaunchState()
+    launchModule = undefined
+    vi.doUnmock(STREAM)
+    vi.doUnmock(RUN_INDEX)
+    vi.doUnmock(LAUNCH)
+    vi.unstubAllGlobals()
+  })
+
+  async function openWorkflowDrawer(prompt: string) {
+    render(<Operator state="ready" />)
+    await waitFor(() => expect(document.querySelector('#launch-repo-select')).not.toBeNull())
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    expect(screen.getByRole('radio', {name: 'Gateway'})).toBeChecked()
+    expect(screen.getByRole('radio', {name: 'Workflow'})).toHaveAccessibleDescription(/repository’s credentials/)
+    fireEvent.click(screen.getByRole('radio', {name: 'Workflow'}))
+    fireEvent.input(screen.getByRole('textbox', {name: 'Prompt'}), {target: {value: prompt}})
+    const submit = document.querySelector('#launch-form [type="submit"]') as HTMLButtonElement
+    submit.focus()
+    fireEvent.submit(document.querySelector('#launch-form') as HTMLFormElement)
+    return submit
+  }
+
+  it('dispatches a workflow over the wire and links the repository Actions page without a card or stream', async () => {
+    await openWorkflowDrawer('fix the flaky test')
+
+    const link = await screen.findByRole('link', {name: 'View fro-bot/agent runs'})
+    expect(link).toHaveAttribute('href', 'https://github.com/fro-bot/agent/actions')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(screen.getByText(/Workflow accepted/)).toBeVisible()
+    expect(screen.getByTestId('launch-drawer')).toBeVisible()
+
+    const sent = wire.filter(call => call.url.endsWith('/dispatch'))
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.url).toBe('/operator/dispatch')
+    expect((sent[0]?.init.headers as Record<string, string>)['x-csrf-token']).toBe('tok')
+    const body = JSON.parse(String(sent[0]?.init.body)) as Record<string, unknown>
+    expect(body).toEqual({repo: 'fro-bot/agent', task: 'fix the flaky test', idempotencyKey: expect.any(String)})
+    expect(wire.some(call => call.url.endsWith('/runs'))).toBe(false)
+    expect(initOperatorStream).not.toHaveBeenCalled()
+    expect(document.querySelector('[data-testid="run-card"]')).toBeNull()
+  })
+
+  it('cancels a submit before the runtime is ready, so the prompt never reaches the URL', async () => {
+    let release: (outcome: string) => void = () => {}
+    const gate = new Promise<string>(resolve => { release = resolve })
+    let reached = false
+    runIndexInit = () => {
+      reached = true
+      return gate
+    }
+    const before = window.location.href
+    render(<Operator state="ready" />)
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    const submit = document.querySelector('#launch-form [type="submit"]') as HTMLButtonElement
+    // The runtime is mid-init, held before the launch module attaches its submit handler.
+    await waitFor(() => expect(reached).toBe(true))
+    expect(submit).toBeDisabled()
+
+    fireEvent.input(screen.getByRole('textbox', {name: 'Prompt'}), {target: {value: 'secret prompt'}})
+    expect(fireEvent.submit(document.querySelector('#launch-form') as HTMLFormElement)).toBe(false)
+    expect(window.location.href).toBe(before)
+    expect(wire.some(call => call.url.endsWith('/dispatch') || call.url.endsWith('/runs'))).toBe(false)
+
+    release('empty')
+    await waitFor(() => expect(submit).toBeEnabled())
+  })
+
+  it('clears an earlier success when a different workflow request is refused', async () => {
+    const replies = [
+      {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'},
+      {outcome: 'invalid-task'},
+    ]
+    dispatchReply = async () => json(200, {outcome: replies.shift()})
+    const submit = await openWorkflowDrawer('first task')
+    await screen.findByText(/Workflow accepted/)
+
+    // The accepted dispatch resets the form, so Workflow is chosen again for the next request.
+    await waitFor(() => expect(submit).toBeEnabled())
+    fireEvent.click(screen.getByRole('radio', {name: 'Workflow'}))
+    fireEvent.input(screen.getByRole('textbox', {name: 'Prompt'}), {target: {value: 'second task'}})
+    fireEvent.submit(document.querySelector('#launch-form') as HTMLFormElement)
+
+    await waitFor(() => expect(document.querySelector('#launch-error')).toBeVisible())
+    expect(document.querySelector('#launch-error')).toHaveTextContent(/refused this task/)
+    expect(screen.queryByText(/Workflow accepted/)).toBeNull()
+    expect(screen.queryByRole('link', {name: 'View fro-bot/agent runs'})).toBeNull()
+  })
+
+  it('keeps the uncertain warning and Actions link through cancelled, refused and accepted retries', async () => {
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValue(true)
+    vi.stubGlobal('confirm', confirm)
+    const replies = [
+      {outcome: 'github-unavailable'},
+      {outcome: 'invalid-task'},
+      {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'},
+    ]
+    dispatchReply = async () => json(200, {outcome: replies.shift()})
+    const form = () => document.querySelector('#launch-form') as HTMLFormElement
+    const posts = () => wire.filter(call => call.url.endsWith('/dispatch')).length
+    const link = () => screen.getByRole('link', {name: 'View fro-bot/agent runs'})
+
+    const submit = await openWorkflowDrawer('ship it')
+    await screen.findByText(/Delivery uncertain/)
+    expect(link()).toHaveAttribute('href', 'https://github.com/fro-bot/agent/actions')
+    expect(posts()).toBe(1)
+
+    // Cancelled retry: no request, warning stays.
+    await waitFor(() => expect(submit).toBeEnabled())
+    fireEvent.submit(form())
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(posts()).toBe(1)
+    expect(screen.getByText(/Delivery uncertain/)).toBeVisible()
+    expect(link()).toBeVisible()
+
+    // Confirmed retry refused: the refusal is a launch error, the earlier request is still unconfirmed.
+    fireEvent.submit(form())
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(posts()).toBe(2))
+    await waitFor(() => expect(document.querySelector('#launch-error')).toBeVisible())
+    expect(document.querySelector('#launch-error')).toHaveTextContent(/refused this task/)
+    expect(screen.getByText(/earlier request is still unconfirmed/i)).toBeVisible()
+    expect(link()).toBeVisible()
+
+    // Confirmed retry accepted: the retry's acceptance does not resolve the earlier request.
+    await waitFor(() => expect(submit).toBeEnabled())
+    fireEvent.submit(form())
+    await screen.findByText(/Retry accepted/)
+    expect(confirm).toHaveBeenCalledTimes(3)
+    expect(posts()).toBe(3)
+    expect(screen.getByText(/earlier request is still unconfirmed/i)).toBeVisible()
+    expect(screen.queryByText(/^Workflow accepted/)).toBeNull()
+    expect(link()).toBeVisible()
+  })
+
+  it('shows a workflow result that settled while hidden on Runs, without opening the drawer or moving focus', async () => {
+    let settle: (response: Response) => void = () => {}
+    const pending = new Promise<Response>(resolve => { settle = resolve })
+    dispatchReply = () => pending
+    const {rerender} = render(<Operator state="ready" />)
+    await waitFor(() => expect(document.querySelector('#launch-repo-select')).not.toBeNull())
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    fireEvent.click(screen.getByRole('radio', {name: 'Workflow'}))
+    fireEvent.input(screen.getByRole('textbox', {name: 'Prompt'}), {target: {value: 'background task'}})
+    const submit = document.querySelector('#launch-form [type="submit"]') as HTMLButtonElement
+    fireEvent.submit(document.querySelector('#launch-form') as HTMLFormElement)
+    await waitFor(() => expect(wire.some(call => call.url.endsWith('/dispatch'))).toBe(true))
+
+    // Another view shows: the drawer closes while the request is still pending.
+    rerender(<Operator state="ready" isActive={false} />)
+    const drawer = screen.getByTestId('launch-drawer')
+    expect(drawer).toHaveStyle({display: 'none'})
+    settle(json(200, {outcome: {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'}}))
+    await waitFor(() => expect(submit).toBeEnabled())
+
+    const focused = document.activeElement
+    rerender(<Operator state="ready" />)
+    const link = screen.getByRole('link', {name: 'View fro-bot/agent runs'})
+    expect(link).toBeVisible()
+    expect(drawer.contains(link)).toBe(false)
+    expect(screen.getByText(/Workflow accepted/)).toBeVisible()
+    expect(drawer).toHaveStyle({display: 'none'})
+    expect(document.activeElement).toBe(focused)
+    expect(document.querySelectorAll('#dispatch-status')).toHaveLength(1)
+
+    // Reopening moves the one status region back into the drawer.
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    expect(drawer.contains(screen.getByRole('link', {name: 'View fro-bot/agent runs'}))).toBe(true)
+    expect(document.querySelectorAll('#dispatch-status')).toHaveLength(1)
+  })
+
+  it('keeps keyboard focus in the drawer while a workflow request is in flight', async () => {
+    let settle: (response: Response) => void = () => {}
+    dispatchReply = () => new Promise<Response>(resolve => { settle = resolve })
+    const submit = await openWorkflowDrawer('long task')
+    const close = screen.getByTestId('close-drawer-btn')
+    await waitFor(() => expect(submit).toBeDisabled())
+    expect(screen.getByRole('radio', {name: 'Workflow'})).toBeDisabled()
+    expect(screen.getByRole('textbox', {name: 'Prompt'})).toBeDisabled()
+
+    // Focus sits on the now-disabled submit button; Tab must land on an enabled drawer control.
+    fireEvent.keyDown(document.body, {key: 'Tab'})
+    expect(document.activeElement).toBe(close)
+
+    // Close is the only enabled control, so Tab and Shift+Tab both stay on it.
+    expect(fireEvent.keyDown(close, {key: 'Tab'})).toBe(false)
+    expect(document.activeElement).toBe(close)
+    expect(fireEvent.keyDown(close, {key: 'Tab', shiftKey: true})).toBe(false)
+    expect(document.activeElement).toBe(close)
+
+    // Reopening mid-request skips the disabled controls and focuses Close.
+    fireEvent.click(close)
+    fireEvent.click(screen.getByTestId('launch-trigger-btn'))
+    expect(document.activeElement).toBe(close)
+
+    settle(json(200, {outcome: {outcome: 'accepted', owner: 'fro-bot', repo: 'agent'}}))
+    await waitFor(() => expect(submit).toBeEnabled())
   })
 })

@@ -21,6 +21,7 @@
 
 export type {OperatorApprovalFrame} from './approval-frame.ts'
 export type {OperatorDecisionState, PermissionReply} from './approval.ts'
+export type {OperatorDispatchErrorBody, OperatorDispatchOutcome, OperatorDispatchRequest, OperatorDispatchResponse} from './dispatch.ts'
 export type {OperatorIdentity} from './identity.ts'
 export {OPERATOR_LAUNCH_PROMPT_MAX_LENGTH, OPERATOR_LAUNCH_PROMPT_TOO_LONG} from './launch-prompt.ts'
 export type {OperatorLaunchPromptRejectionReason} from './launch-prompt.ts'

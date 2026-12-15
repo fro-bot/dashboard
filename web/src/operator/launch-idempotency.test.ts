@@ -47,10 +47,14 @@ describe('launch idempotency key', () => {
     vi.useRealTimers()
     vi.doUnmock(STREAM_SPECIFIER)
     vi.unstubAllGlobals()
+    vi.restoreAllMocks()
   })
 
   /** Mount over a `/runs` handler that gets the 1-based attempt number; two repos are on offer. */
-  async function mount(runs: Handler = () => jsonResponse(202, {runId: 'run-idem-001'})) {
+  async function mount(
+    runs: Handler = () => jsonResponse(202, {runId: 'run-idem-001'}),
+    csrf: Handler = () => jsonResponse(200, {csrfToken: 'tok'}),
+  ) {
     vi.doMock(STREAM_SPECIFIER, () => ({
       initOperatorStream: vi.fn(),
       takeUsableFinishedRun: vi.fn(() => undefined),
@@ -63,13 +67,19 @@ describe('launch idempotency key', () => {
     launchModule = await import('../../../public/operator-launch.js')
 
     const sent: SentRun[] = []
+    const dispatches: RequestInit[] = []
+    let csrfCalls = 0
+    vi.stubGlobal('confirm', vi.fn(() => true))
+    // Node's SHA-256 settles on the thread pool, outside the fake clock; an identity digest settles at once.
+    vi.spyOn(globalThis.crypto.subtle, 'digest').mockImplementation(async (_, data) => (data as Uint8Array).slice().buffer)
     vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
-      if (input.endsWith('/session/csrf')) return jsonResponse(200, {csrfToken: 'tok'})
+      if (input.endsWith('/session/csrf')) return csrf(++csrfCalls)
       if (input.endsWith('/repos')) {
         return jsonResponse(200, [{owner: 'fro-bot', repo: 'agent'}, {owner: 'fro-bot', repo: 'dashboard'}])
       }
-      if (input.endsWith('/runs')) {
+      if (input.endsWith('/dispatch') || input.endsWith('/runs')) {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        if (input === '/operator/dispatch') dispatches.push(init)
         sent.push({
           bodyKey: body.idempotencyKey,
           headerKey: (init.headers as Record<string, string>)['idempotency-key'],
@@ -83,10 +93,11 @@ describe('launch idempotency key', () => {
     document.body.innerHTML = `
       <div id="repo-picker-container"></div>
       <form id="launch-form">
+        <fieldset id="launch-mode"><input type="radio" name="mode" value="workflow"></fieldset>
         <textarea id="launch-prompt" name="prompt"></textarea>
         <div id="launch-prompt-status" role="status"></div>
         <div id="launch-error" role="alert" hidden></div>
-        <button type="submit">Launch</button>
+        <button type="submit" disabled>Launch</button>
       </form>
       <div data-role="run-index-list"></div>`
 
@@ -96,6 +107,10 @@ describe('launch idempotency key', () => {
 
     const form = document.querySelector<HTMLFormElement>('#launch-form') as HTMLFormElement
     const textarea = document.querySelector<HTMLTextAreaElement>('#launch-prompt') as HTMLTextAreaElement
+    const results: unknown[] = []
+    form.addEventListener('workflow-result', event => results.push((event as CustomEvent).detail))
+    const starts: unknown[] = []
+    form.addEventListener('workflow-start', event => starts.push((event as CustomEvent).detail))
     const timeoutMs = launchModule.LAUNCH_FETCH_TIMEOUT_MS
 
     const flush = async () => {
@@ -103,6 +118,9 @@ describe('launch idempotency key', () => {
     }
     return {
       sent,
+      dispatches,
+      results,
+      starts,
       form,
       textarea,
       remount: async () => {
@@ -124,6 +142,363 @@ describe('launch idempotency key', () => {
   }
 
   const keysOf = (sent: readonly SentRun[]) => sent.map(run => run.bodyKey)
+
+  const workflow = () => document.querySelector('[value="workflow"]') as HTMLInputElement
+  const accepted = {outcome: {outcome: 'accepted', owner: 'fro-bot', repo: 'agent', runUrl: 'https://evil.example'}}
+
+  it('reuses the dispatch key after CSRF refresh and a lost reply without streaming', async () => {
+    const m = await mount(attempt => {
+      if (attempt === 1) return jsonResponse(400, {})
+      if (attempt === 2) throw new Error('lost')
+      return jsonResponse(200, accepted)
+    })
+    workflow().checked = true
+    await m.submit()
+    expect(m.results).toEqual([{repo: 'fro-bot/agent', accepted: false}])
+    await m.submit()
+    expect(m.dispatches).toHaveLength(3)
+    for (const request of m.dispatches) {
+      expect(request).toMatchObject({method: 'POST', credentials: 'include', redirect: 'error', headers: {'x-csrf-token': 'tok'}})
+      expect(JSON.parse(String(request.body))).toEqual({repo: 'fro-bot/agent', task: 'a prompt', idempotencyKey: expect.any(String)})
+    }
+    expect(new Set(keysOf(m.sent)).size).toBe(1)
+    expect(m.results[1]).toEqual({repo: 'fro-bot/agent', accepted: true, priorUncertain: true})
+    expect(globalThis.confirm).toHaveBeenCalledOnce()
+    expect(m.form.querySelector('button')?.textContent).toBe('Launch')
+    expect(document.querySelector('[data-testid="run-card"]')).toBeNull()
+    expect(m.textarea.value).toBe('')
+  })
+
+  it('retains the key if a refresh fails between a lost dispatch response and its retry', async () => {
+    const m = await mount(attempt => attempt === 1 ? jsonResponse(502, {}) : jsonResponse(200, accepted))
+    workflow().checked = true
+    await m.submit()
+    vi.mocked(globalThis.fetch).mockRejectedValueOnce(new Error('offline'))
+    await m.submit()
+    await m.submit()
+    expect(m.dispatches).toHaveLength(2)
+    expect(new Set(keysOf(m.sent)).size).toBe(1)
+  })
+
+  it('blocks concurrent workflow submissions and separates gateway retry identity', async () => {
+    const m = await mount(() => never<Response>())
+    workflow().checked = true
+    await m.submit()
+    await m.submit('a prompt', {stall: true})
+    expect(m.sent).toHaveLength(1)
+    workflow().checked = false
+    await m.submit('a prompt', {stall: true})
+    expect(new Set(keysOf(m.sent)).size).toBe(2)
+  })
+
+  it.each([
+    [404, {}, 'Workflow dispatch is unavailable.'],
+    [429, {}, 'rate limit'],
+    [500, {}, 'uncertain'],
+    [200, {outcome: {outcome: 'workflow-not-found'}}, 'Workflow not found'],
+    [200, {outcome: {outcome: 'github-unavailable'}}, 'uncertain'],
+    [200, {outcome: {outcome: 'accepted'}}, 'uncertain'],
+    [200, {outcome: {outcome: 'future'}}, 'The workflow request was not accepted.'],
+    [200, {outcome: {outcome: ''}}, 'uncertain'],
+    [200, {}, 'uncertain'],
+    [200, {outcome: {...accepted.outcome, repo: 'other'}}, 'uncertain'],
+    [200, {outcome: {outcome: 'missing-actions-permission'}}, 'permission to run Actions'],
+    [400, {}, 'rejected'],
+  ] as const)('does not announce acceptance for %s %j', async (status, body, text) => {
+    const m = await mount(() => jsonResponse(status, body))
+    workflow().checked = true
+    await m.submit()
+    if (text === 'uncertain') expect(m.results).toEqual([{repo: 'fro-bot/agent', accepted: false}])
+    else {
+      expect(m.form.textContent).toContain(text)
+      expect(m.results).toEqual([])
+    }
+    expect(m.textarea.value).toBe('a prompt')
+    expect(m.form.textContent).not.toContain('future')
+    expect(m.form.textContent).not.toContain('earlier')
+  })
+
+  it('keeps an uncertain dispatch key across a gateway launch and another accepted workflow', async () => {
+    const m = await mount(attempt => {
+      if (attempt === 1) return jsonResponse(500, {})
+      if (attempt === 2) return jsonResponse(202, {runId: 'run-idem-001'})
+      return jsonResponse(200, accepted)
+    })
+    workflow().checked = true
+    await m.submit()
+    workflow().checked = false
+    await m.submit()
+    expect(document.querySelector('[data-testid="run-card"]')).not.toBeNull()
+    workflow().checked = true
+    await m.submit('another task')
+    workflow().checked = true
+    await m.submit()
+    const keys = keysOf(m.sent)
+    expect(keys[3]).toBe(keys[0])
+    expect(new Set(keys.slice(0, 3)).size).toBe(3)
+  })
+
+  it.each([
+    [404, {}, 'Workflow dispatch is unavailable.'],
+    [429, {}, 'rate limit'],
+    [200, {outcome: {outcome: 'workflow-not-found'}}, 'Workflow not found'],
+    [200, {outcome: {outcome: 'future'}}, 'was not accepted'],
+  ] as const)('keeps an uncertain key and the uncertainty through a later %s %j', async (status, body, text) => {
+    const m = await mount(attempt => {
+      if (attempt === 1) throw new Error('lost')
+      if (attempt === 2) return jsonResponse(status, body)
+      return jsonResponse(200, accepted)
+    })
+    workflow().checked = true
+    await m.submit()
+    await m.submit()
+    expect(m.form.textContent).toContain(text)
+    expect(m.form.textContent).not.toContain('earlier')
+    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: false, priorUncertain: true})
+    await m.submit()
+    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: true, priorUncertain: true})
+    expect(new Set(keysOf(m.sent)).size).toBe(1)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(globalThis.confirm).toHaveBeenCalledTimes(2)
+    workflow().checked = true
+    await m.submit()
+    expect(new Set(keysOf(m.sent)).size).toBe(2)
+    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: true})
+    expect(globalThis.confirm).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    [500, {}],
+    [200, {outcome: {outcome: 'github-unavailable'}}],
+  ] as const)('asks before retrying an unresolved %s %j, and a cancel sends nothing', async (status, body) => {
+    const m = await mount(attempt => attempt === 2 ? jsonResponse(404, {}) : jsonResponse(status, body))
+    workflow().checked = true
+    await m.submit()
+    await m.submit()
+    const error = m.form.textContent
+    expect(error).toContain('Workflow dispatch is unavailable.')
+    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: false, priorUncertain: true})
+    const results = [...m.results]
+    const calls = vi.mocked(globalThis.fetch).mock.calls.length
+    vi.mocked(globalThis.confirm).mockReturnValueOnce(false)
+    await m.submit()
+    expect(globalThis.confirm).toHaveBeenLastCalledWith(
+      'Retrying may start a second workflow run. Check GitHub Actions for the earlier attempt first. Retry anyway?',
+    )
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(calls)
+    expect(m.form.textContent).toBe(error)
+    expect(m.results).toEqual(results)
+    expect(m.starts).toEqual([{priorUncertain: false}, {priorUncertain: true}])
+    expect(m.form.querySelector('button')?.disabled).toBe(false)
+    await m.submit()
+    expect(m.dispatches).toHaveLength(3)
+    expect(new Set(keysOf(m.sent)).size).toBe(1)
+  })
+
+  it('retries a fresh 429 with the same key and no prior-uncertainty event', async () => {
+    const m = await mount(attempt => attempt === 1 ? jsonResponse(429, {}) : jsonResponse(200, accepted))
+    workflow().checked = true
+    await m.submit()
+    expect(m.results).toEqual([])
+    await m.submit()
+    expect(new Set(keysOf(m.sent)).size).toBe(1)
+    expect(globalThis.confirm).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [200, accepted],
+    [200, {outcome: {outcome: 'workflow-not-found'}}],
+    [200, {outcome: {outcome: 'future'}}],
+    [404, {}],
+  ] as const)('releases a fresh key and its timer after %s %j', async (status, body) => {
+    const m = await mount(() => jsonResponse(status, body))
+    workflow().checked = true
+    await m.submit()
+    expect(vi.getTimerCount()).toBe(0)
+    workflow().checked = true
+    await m.submit()
+    expect(new Set(keysOf(m.sent)).size).toBe(2)
+    expect(globalThis.confirm).not.toHaveBeenCalled()
+    expect(m.starts).toEqual([{priorUncertain: false}, {priorUncertain: false}])
+  })
+
+  it('expires an idle uncertain key 10 minutes after its last reply, not after minting', async () => {
+    const m = await mount(attempt => {
+      if (attempt === 1) throw new Error('lost')
+      if (attempt === 2) return jsonResponse(429, {})
+      return jsonResponse(500, {})
+    })
+    workflow().checked = true
+    await m.submit()
+    await vi.advanceTimersByTimeAsync(9 * 60_000)
+    await m.submit()
+    await vi.advanceTimersByTimeAsync(9 * 60_000)
+    await m.submit()
+    expect(new Set(keysOf(m.sent)).size).toBe(1)
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(vi.getTimerCount()).toBe(0)
+    const calls = vi.mocked(globalThis.fetch).mock.calls.length
+    vi.mocked(globalThis.confirm).mockReturnValueOnce(false)
+    await m.submit()
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(calls)
+    expect(m.starts).toHaveLength(3)
+    await m.submit()
+    expect(globalThis.confirm).toHaveBeenCalledTimes(4)
+    expect(m.starts.at(-1)).toEqual({priorUncertain: true})
+    expect(new Set(keysOf(m.sent)).size).toBe(2)
+  })
+
+  it('does not expire a key while a request using it is in flight', async () => {
+    const m = await mount(attempt => attempt === 2 ? never<Response>() : jsonResponse(500, {}))
+    workflow().checked = true
+    await m.submit()
+    await vi.advanceTimersByTimeAsync(10 * 60_000 - 1)
+    await m.submit('a prompt', {stall: true})
+    await m.submit()
+    expect(new Set(keysOf(m.sent)).size).toBe(1)
+  })
+
+  it('keeps an uncertain key across many other tasks that hit the rate limit', async () => {
+    const m = await mount(attempt => {
+      if (attempt === 1) throw new Error('lost')
+      return attempt < 18 ? jsonResponse(429, {}) : jsonResponse(200, accepted)
+    })
+    workflow().checked = true
+    await m.submit()
+    for (let i = 0; i < 16; i++) await m.submit(`task ${i}`)
+    await m.submit()
+    const keys = keysOf(m.sent)
+    expect(keys).toHaveLength(18)
+    expect(keys[17]).toBe(keys[0])
+    expect(new Set(keys).size).toBe(17)
+  })
+
+  it('an accepted workflow does not drop a held gateway key', async () => {
+    const m = await mount(attempt => {
+      if (attempt === 1) throw new Error('lost')
+      if (attempt === 2) return jsonResponse(200, accepted)
+      return jsonResponse(202, {runId: 'run-idem-030'})
+    })
+    await m.submit()
+    workflow().checked = true
+    await m.submit('another task')
+    expect(m.results).toEqual([{repo: 'fro-bot/agent', accepted: true}])
+    await m.submit()
+    const keys = keysOf(m.sent)
+    expect(keys[2]).toBe(keys[0])
+    expect(keys[1]).not.toBe(keys[0])
+  })
+
+  it.each([
+    ['accepted', jsonResponse(200, accepted)],
+    ['github-unavailable', jsonResponse(200, {outcome: {outcome: 'github-unavailable'}})],
+    ['lost', undefined],
+  ] as const)('a remount cannot resend a pending workflow, and its stale %s reply needs confirmation', async (_, stale) => {
+    let answerStale: (response: Response) => void = () => {}
+    let loseStale: (error: Error) => void = () => {}
+    const m = await mount(attempt => {
+      if (attempt === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          answerStale = resolve
+          loseStale = reject
+        })
+      }
+      return jsonResponse(200, accepted)
+    })
+    workflow().checked = true
+    await m.submit()
+    launchModule?.resetLaunchState()
+    await m.remount()
+    expect(m.form.querySelector('button')?.textContent).toBe('Launch')
+    const calls = vi.mocked(globalThis.fetch).mock.calls.length
+    await m.submit()
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(calls)
+    expect(m.form.textContent).toContain('This workflow request is still in progress.')
+    expect(m.starts).toEqual([{priorUncertain: false}])
+
+    if (stale === undefined) loseStale(new Error('lost'))
+    else answerStale(stale)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(m.results).toEqual([])
+    vi.mocked(globalThis.confirm).mockReturnValueOnce(false)
+    await m.submit()
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(calls)
+    expect(m.starts).toHaveLength(1)
+    await m.submit()
+
+    expect(globalThis.confirm).toHaveBeenCalledTimes(2)
+    expect(m.starts.at(-1)).toEqual({priorUncertain: true})
+    expect(m.results.at(-1)).toEqual({repo: 'fro-bot/agent', accepted: true, priorUncertain: true})
+    expect(new Set(keysOf(m.sent)).size).toBe(1)
+    expect(m.sent).toHaveLength(2)
+    expect((m.form.querySelector('#launch-mode') as HTMLFieldSetElement).disabled).toBe(false)
+  })
+
+  it.each([
+    ['a fresh submit', false, 1],
+    ['a retry of an unresolved request', true, 1],
+    ['the automatic retry after a 400', false, 2],
+  ] as const)('a teardown during the CSRF refresh before %s sends nothing more', async (_, unresolved, heldCsrf) => {
+    let releaseCsrf: (response: Response) => void = () => {}
+    let csrfCount = 0
+    const m = await mount(
+      attempt => (unresolved && attempt === 1) ? jsonResponse(500, {}) : jsonResponse(400, {}),
+      () => {
+        csrfCount++
+        const target = (unresolved ? 1 : 0) + heldCsrf
+        if (csrfCount !== target) return jsonResponse(200, {csrfToken: 'tok'})
+        return new Promise<Response>(resolve => {
+          releaseCsrf = resolve
+        })
+      },
+    )
+    workflow().checked = true
+    if (unresolved) await m.submit()
+    const before = m.dispatches.length
+    await m.submit()
+    launchModule?.resetLaunchState()
+    const button = m.form.querySelector('button') as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    releaseCsrf(jsonResponse(200, {csrfToken: 'tok'}))
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(m.dispatches).toHaveLength(before + heldCsrf - 1)
+    expect(button.disabled).toBe(true)
+    expect(button.textContent).toBe('Requesting workflow…')
+    await m.remount()
+    expect(button.disabled).toBe(false)
+    await m.submit()
+    const keys = keysOf(m.sent)
+    if (unresolved) expect(keys.at(-1)).toBe(keys[0])
+    if (heldCsrf === 2) expect(keys.at(-1)).not.toBe(keys[0])
+  })
+
+  it('enables Launch only once the submit listener is attached', async () => {
+    const m = await mount()
+    launchModule?.resetLaunchState()
+    const button = m.form.querySelector('button') as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    const original = m.form.addEventListener.bind(m.form)
+    const enabledAt: boolean[] = []
+    vi.spyOn(m.form, 'addEventListener').mockImplementation((type, listener, options) => {
+      if (type === 'submit') enabledAt.push(!button.disabled)
+      original(type, listener, options)
+    })
+    await m.remount()
+    expect(enabledAt).toEqual([false])
+    expect(button.disabled).toBe(false)
+  })
+
+  it('matches retries on the trimmed task and still sends the task as typed', async () => {
+    const m = await mount(() => jsonResponse(500, {}))
+    workflow().checked = true
+    await m.submit('  a prompt\n')
+    await m.submit('a prompt')
+    expect(new Set(keysOf(m.sent)).size).toBe(1)
+    expect(m.dispatches.map(request => JSON.parse(String(request.body)).task)).toEqual(['  a prompt\n', 'a prompt'])
+    expect(vi.mocked(globalThis.crypto.subtle.digest).mock.calls.map(([algorithm]) => algorithm)).toEqual(['SHA-256', 'SHA-256'])
+  })
 
   it('sends the key in the JSON body, outside fixture mode, and in the header', async () => {
     const m = await mount()

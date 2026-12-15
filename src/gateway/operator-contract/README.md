@@ -9,6 +9,10 @@ inlined boundary types for RunPhase/Surface/RunState).
 
 ## Files and their upstream sources
 
+- `dispatch.ts` — dispatch wire types from fro-bot/agent commit `a025c19a93040d538e3b9a4108459410e25a3676`,
+  with the version comment removed. The gateway already serves this route. Keep the stream pin matched to
+  the deployed gateway independently of these types.
+
 - `run-status.ts`, `approval.ts`, `identity.ts`, `parse.ts`, `redaction.ts`,
   `responses.ts`, `version.ts` — vendored from the operator-contract barrel
   (packages/gateway/src/operator-contract/).
