@@ -486,7 +486,7 @@ jobs:
 
   # Dispatch the gated infra deploy for the version just released. Best-effort: this
   # runs AFTER the release job, so a dispatch failure never affects the published
-  # image/tag/release. The infra `deploy-dashboard.yaml` validates the version,
+  # image/tag/release. The infra router (`deploy.yaml`, `app=dashboard`) validates the version,
   # independently resolves+verifies the digest, and waits on the operator approval
   # gate (environment: dashboard in infra) before deploying — this dispatch only
   # reaches that gate, it does not bypass it.
@@ -541,7 +541,7 @@ jobs:
           repositories: infra
           permission-actions: write
 
-      - name: 🚀 Dispatch infra deploy-dashboard
+      - name: 🚀 Dispatch the infra dashboard deploy
         env:
           GH_TOKEN: ${{ steps.dispatch-token.outputs.token }}
           VERSION: ${{ needs.release.outputs.tag }}
@@ -549,13 +549,15 @@ jobs:
         run: |
           # Best-effort: the image is already published. A dispatch failure annotates
           # but does not fail — infra can be triggered manually as a fallback.
-          if gh workflow run deploy-dashboard.yaml \
+          # infra's `deploy-dashboard.yaml` has no direct trigger: the router `deploy.yaml` calls it for `app=dashboard`.
+          if gh workflow run deploy.yaml \
               --repo marcusrbrown/infra \
               --ref main \
+              -f app=dashboard \
               -f version="$VERSION" \
               -f digest="$DIGEST"; then
-            echo "Dispatched deploy-dashboard for $VERSION (digest $DIGEST) — awaiting operator approval in infra."
+            echo "Dispatched the infra dashboard deploy for $VERSION (digest $DIGEST) — awaiting operator approval in infra."
           else
             rc=$?
-            echo "::warning title=Deploy dispatch failed::Could not dispatch infra deploy-dashboard for $VERSION (exit $rc). The image is published; trigger the infra deploy manually. A 422 means the infra input contract changed (e.g. a renamed input)."
+            echo "::warning title=Deploy dispatch failed::Could not dispatch the infra dashboard deploy for $VERSION (exit $rc). The image is published; trigger the infra deploy manually. A 422 means the infra input contract changed (e.g. a renamed input or workflow)."
           fi
