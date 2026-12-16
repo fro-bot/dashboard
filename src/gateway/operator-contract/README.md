@@ -127,6 +127,18 @@ inlined boundary types for RunPhase/Surface/RunState).
   It is defined here so the vendored contract and the web-side duplicate
   (`web/src/push/push-types.ts`) share one canonical string set.
 
+## Moving the pin
+
+The server reader and the browser each compare the stream's `ready` frame to the pin with strict equality and stop on
+a mismatch, and the browser's drift state does not recover. A pin change therefore deploys in one window with the
+Gateway release that serves the new version:
+
+1. Deploy the Gateway first. From then until step 2, new and reconnecting dashboard streams stop with a drift error.
+   Runs keep going, and Discord is not affected.
+2. Deploy the dashboard release that carries the new pin.
+3. Open a run and confirm its stream reaches `live`.
+4. Refresh every dashboard tab that was open before step 2. It still holds the old pin.
+
 ## Listing routes can answer 503
 
 `GET /operator/repos` and `GET /operator/runs` answer `503 {error: 'redaction-policy-unavailable'}` while the
