@@ -640,13 +640,16 @@ async function buildDashboardApp(opts?: DashboardAppConfig): Promise<Hono<{Varia
     }),
   )
 
-  // ── Wiki responses are never cached ─────────────────────────────────────────
+  // ── Wiki and listener message responses are never cached ────────────────────
   // Registered ahead of the rate limiter and auth middleware so redirects, 429s,
-  // and refusals on /api/wiki carry it too.
-  app.use('/api/wiki/*', async (c, next) => {
+  // and refusals on these paths carry it too. The machine-write path
+  // /api/listener/ingest is deliberately not covered.
+  const neverStore: MiddlewareHandler = async (c, next) => {
     await next()
     c.res.headers.set('cache-control', 'no-store')
-  })
+  }
+  app.use('/api/wiki/*', neverStore)
+  app.use('/api/listener/messages/*', neverStore)
 
   // ── Rate limiting middleware (defense-in-depth; real limiting belongs at Caddy) ──
   // Keyed on a trusted-proxy-aware client address (see client-address.ts): behind Caddy the
