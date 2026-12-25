@@ -263,6 +263,50 @@ describe('operator listener channel routes', () => {
     expect([401, 302, 303]).toContain(res.status)
   })
 
+  it('GET /api/listener/messages is never stored by the browser', async () => {
+    const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+    const res = await app.request('/api/listener/messages?unreadOnly=true&limit=5', {
+      headers: {cookie: sessionCookieHeader()},
+    })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('cache-control')).toBe('no-store')
+  })
+
+  it('an unauthenticated read still redirects to login', async () => {
+    const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+    const res = await app.request('/api/listener/messages')
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe('/auth/login')
+  })
+
+  it('the login redirect for an unauthenticated read carries no-store', async () => {
+    const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+    const res = await app.request('/api/listener/messages')
+    expect(res.headers.get('cache-control')).toBe('no-store')
+  })
+
+  it('POST /api/listener/ingest sets no Cache-Control', async () => {
+    const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+    const res = await app.request('/api/listener/ingest', {
+      method: 'POST',
+      headers: ingestHeaders(VALID_BODY),
+      body: VALID_BODY,
+    })
+    expect(res.status).toBe(202)
+    expect(res.headers.get('cache-control')).toBeNull()
+  })
+
+  it.each([
+    ['/api/monitoring', 'no-store'],
+    ['/api/status', 'no-store'],
+    ['/api/wiki/pages', 'no-store'],
+    ['/api/healthz', null],
+  ])('%s keeps its Cache-Control (%s)', async (path, expected) => {
+    const app = await buildTestApp({listenerStore: store, listenerIngestKey: INGEST_KEY})
+    const res = await app.request(path, {headers: {cookie: sessionCookieHeader()}})
+    expect(res.headers.get('cache-control')).toBe(expected)
+  })
+
   it('when no ingest key is configured, POST /api/listener/ingest → 404', async () => {
     const app = await buildTestApp({listenerStore: store, listenerIngestKey: null})
     const res = await app.request('/api/listener/ingest', {
