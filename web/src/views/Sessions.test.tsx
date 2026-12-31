@@ -3,6 +3,8 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import App from '../App.tsx'
 import {PINNED_CONTRACT_VERSION} from '../../../public/operator-stream.js'
 import {setOutputRendererLoader} from '../operator/renderer-source.ts'
+import type {ThreadMessage} from '../operator/threads.ts'
+import {Sessions} from './Sessions.tsx'
 
 const repo = 'owner/project'
 const route = `/#/sessions/${repo}`
@@ -11,10 +13,11 @@ const message = {author: 'sam', text: '**test**', bot: false, messageId: '1', se
 const run = {repo, runId: 'run-1', threadId: '12', status: 'running', createdAt: thread.lastActivityAt}
 const posts: unknown[] = []
 let streams: Map<string, ReadableStreamDefaultController<Uint8Array>>
-let launch: Response
+let launch: Response | Promise<Response>
 let historyStatus: number
 let running: boolean
-let finished: boolean
+let messages: ThreadMessage[]
+const reply = {...message, bot: true, messageId: '2', text: 'Stored reply'}
 
 function frame(event: string, data: unknown) {
   return new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
@@ -28,7 +31,7 @@ beforeEach(() => {
   launch = Response.json({runId: 'run-1', threadId: '12'}, {status: 202})
   historyStatus = 200
   running = false
-  finished = false
+  messages = [message]
   vi.stubGlobal('matchMedia', () => ({matches: false, addEventListener() {}, removeEventListener() {}}))
   vi.doMock('/static/operator-launch.js?manual=1', () => import('../../../public/operator-launch.js'))
   vi.doMock('/static/operator-stream.js?manual=1', () => import('../../../public/operator-stream.js'))
@@ -47,7 +50,7 @@ beforeEach(() => {
       if (historyStatus !== 200) return Response.json({reason: 'discord-unavailable'}, {status: historyStatus})
       const older = url.endsWith('?before=1')
       return Response.json({...thread, messages: older ? [{...message, messageId: '0', author: 'pat', text: 'Earlier'}]
-        : [message, ...(finished ? [{...message, bot: true, messageId: '2', text: 'Stored reply'}] : [])],
+        : messages,
       nextCursor: older ? undefined : '1'})
     }
     if (url.endsWith('/stream')) {
@@ -92,7 +95,6 @@ describe('Sessions', () => {
     const link = await open()
     expect(screen.getByText(/older sessions are missing/i)).toBeVisible()
     expect(screen.getByRole('heading', {name: thread.name})).toHaveFocus()
-    expect(screen.getByText('You')).toBeVisible()
     fireEvent.click(screen.getByRole('button', {name: 'Older messages'}))
     expect(await screen.findByText('Earlier')).toBeVisible()
     expect(screen.getByText('pat')).toBeVisible()
@@ -101,6 +103,34 @@ describe('Sessions', () => {
     await waitFor(() => expect(link).toHaveFocus())
     fireEvent.click(link)
     expect(await screen.findByDisplayValue('Ship it')).toBeVisible()
+  })
+
+  it('shows a matching Discord display name without claiming it is the operator', async () => {
+    await open()
+    expect(screen.queryByText('You')).toBeNull()
+    expect(screen.getByText('sam')).toBeVisible()
+    expect(screen.queryByTitle(/GitHub login/)).toBeNull()
+  })
+
+  it('keeps the draft, URL and retry key when a launch is accepted after sign-out', async () => {
+    const props = {route: {repo, threadId: 'new'}, drafts: new Map<string, string>(), runs: [], navigate: vi.fn()}
+    const view = render(<Sessions {...props} signedOut={false} />)
+    let answer!: (value: Response) => void
+    launch = new Promise(resolve => { answer = resolve })
+    await screen.findByRole('button', {name: 'Start session'})
+    write()
+    fireEvent.click(screen.getByRole('button', {name: 'Start session'}))
+    await waitFor(() => expect(posts).toHaveLength(1))
+    view.rerender(<Sessions {...props} signedOut />)
+    await act(async () => answer(Response.json({runId: 'run-1', threadId: '12'})))
+    expect(props.navigate).not.toHaveBeenCalled()
+    expect(screen.getByDisplayValue('Ship it')).toBeVisible()
+    expect(props.drafts.get(`${repo}/new`)).toBe('Ship it')
+    view.rerender(<Sessions {...props} signedOut={false} />)
+    launch = Response.json({runId: 'run-1', threadId: '12'})
+    fireEvent.click(screen.getByRole('button', {name: 'Start session'}))
+    await waitFor(() => expect(props.navigate).toHaveBeenCalled())
+    expect(posts[1]).toEqual(posts[0])
   })
 
   it('starts without a thread ID and opens the returned conversation', async () => {
@@ -128,9 +158,12 @@ describe('Sessions', () => {
     expect(streams.get(url)).toBe(stream)
     stream?.enqueue(frame('output', {runId: 'run-1', text: 'Live reply', final: false, seq: 0}))
     await screen.findByText('Live reply')
-    finished = true
+    stream?.enqueue(frame('output', {runId: 'run-1', text: 'Stored   reply', final: true, seq: 1}))
+    messages.push(reply)
     stream?.enqueue(frame('status', status('succeeded')))
-    expect(await screen.findByText('Stored reply')).toBeVisible()
+    await screen.findByText('Turn finished')
+    expect(screen.getByText('Stored reply')).toBeVisible()
+    expect(screen.getAllByText('Stored reply')).toHaveLength(1)
     expect(screen.queryByText('Live reply')).toBeNull()
     expect(screen.getAllByText('test', {selector: 'strong'})).toHaveLength(1)
   })
@@ -171,10 +204,47 @@ describe('Sessions', () => {
     stream?.enqueue(frame('status', status('succeeded')))
     await screen.findByText(/waiting for Discord/i)
     expect(screen.getByText('Last output')).toBeVisible()
-    finished = true
+    messages.push({...reply, text: 'Last output'})
     fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
-    await screen.findByText('Stored reply')
-    expect(screen.queryByText('Last output')).toBeNull()
+    await screen.findByText('Turn finished')
+    expect(screen.getAllByText('Last output')).toHaveLength(1)
+  })
+
+  it('keeps the answer over an approval card, ignoring matching replies before the prompt', async () => {
+    running = true
+    await open()
+    const stream = streams.get('/operator/runs/run-1/stream')
+    stream?.enqueue(frame('output', {runId: run.runId, text: 'Answer to this prompt', final: true, seq: 0}))
+    const live = await screen.findByText('Answer to this prompt')
+    messages = [{...reply, messageId: '0', text: 'Answer to this prompt'}, message, {...reply, text: 'Approval settled'}]
+    stream?.enqueue(frame('status', status('succeeded')))
+    await screen.findByText('Approval settled')
+    expect(live).toBeVisible()
+    messages.splice(2, 0, {...reply, messageId: '3', text: 'Answer to this prompt'})
+    fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
+    await waitFor(() => expect(live).not.toBeInTheDocument())
+    expect(screen.getAllByText('Answer to this prompt')).toHaveLength(2)
+  })
+
+  it('keeps the full answer beside a file name, including after a refresh', async () => {
+    running = true
+    await open()
+    const stream = streams.get('/operator/runs/run-1/stream')
+    stream?.enqueue(frame('output', {runId: run.runId, text: 'Long **answer**', final: true, seq: 0}))
+    await screen.findByText('answer', {selector: 'strong'})
+    messages.push({...reply, text: '', attachments: ['full.md']})
+    stream?.enqueue(frame('status', status('succeeded')))
+    const file = await screen.findByText('full.md')
+    expect(file.closest('article')).toHaveTextContent('Long answer')
+    fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
+    await waitFor(() => expect(screen.getByRole('button', {name: 'Refresh messages'})).toBeEnabled())
+    expect(screen.getAllByText('full.md')).toHaveLength(1)
+    expect(screen.getByText('answer', {selector: 'strong'})).toBeVisible()
+    launch = Response.json({runId: 'run-2', threadId: '12'})
+    write()
+    fireEvent.click(screen.getByRole('button', {name: 'Send'}))
+    await waitFor(() => expect(screen.queryByText('answer', {selector: 'strong'})).toBeNull())
+    expect(screen.getByText('full.md')).toBeVisible()
   })
 
   it('resumes a repeat from the run listing when a new launch omitted the thread', async () => {

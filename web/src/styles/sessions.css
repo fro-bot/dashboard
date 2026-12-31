@@ -84,7 +84,10 @@
 .conversation > .session-bar { max-height: 22dvh; overflow: auto; }
 .conversation form { padding: var(--space-3) var(--space-4); border-top: 1px solid var(--color-border); }
 .conversation textarea { resize: vertical; max-height: 24dvh; min-height: 44px; }
-.conversation textarea.operator-input::placeholder { color: var(--color-text-muted); }
+/* The standard placeholder clears AA on the dark input, but not on white. */
+[data-theme="light"] .conversation textarea.operator-input::placeholder {
+  color: color-mix(in srgb, var(--color-text-subtle), var(--color-text-muted));
+}
 .conversation form p:not(:empty) { font-size: var(--text-body-sm); margin-bottom: var(--space-2); }
 .session-scroll { overflow-anchor: none; }
 .session-scroll > div { max-width: 76ch; margin: auto; padding: var(--space-4) var(--space-5); }
@@ -98,7 +101,7 @@
   margin-bottom: var(--space-2);
 }
 .session-message header strong { color: var(--color-text); font: 700 var(--text-body-sm) var(--font-body); }
-.session-message[data-who="you"] header strong { color: var(--color-accent); }
+.session-message[data-who="person"] header strong { color: var(--color-accent); }
 .session-message[data-who="bot"] header strong { color: var(--color-cta-hover); }
 .session-message header time { margin-inline-start: auto; }
 .session-message [data-role="run-output"] { padding: 0; border: none; max-height: none; white-space: pre-wrap; }

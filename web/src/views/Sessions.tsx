@@ -17,7 +17,6 @@ interface SessionsProps {
 
 export interface Workspace extends SessionsProps {
   readonly modules: Awaited<ReturnType<typeof sessionModules>>
-  readonly login?: string
   readonly offline: boolean
   readonly signOut: () => void
 }
@@ -31,7 +30,6 @@ export function Sessions(props: SessionsProps) {
   const {endpointBase = '/operator', route: {repo}, navigate} = props
   const [modules, setModules] = useState<Workspace['modules']>()
   const [repos, setRepos] = useState<string[]>([])
-  const [login, setLogin] = useState<string>()
   const [offline, setOffline] = useState(!navigator.onLine)
   const [error, setError] = useState<ThreadFailure['kind']>()
   const [attempt, setAttempt] = useState(0)
@@ -54,12 +52,6 @@ export function Sessions(props: SessionsProps) {
     void sessionModules().then(async loaded => {
       if (gone) return
       loaded.index.collapseExpandedRun()
-      // The API supplies display names, not user IDs. Login matching is only a visual hint.
-      void fetch(`${endpointBase}/session`, {credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(10000)})
-        .then(async response => {
-          const identity = response.ok ? await response.json() : null
-          if (!gone && typeof identity?.login === 'string') setLogin(identity.login)
-        }).catch(() => {})
       const result = await loaded.launch.buildLaunchClient({endpointBase}).listRepos()
       if (gone) return
       if (result.success) {
@@ -92,7 +84,7 @@ export function Sessions(props: SessionsProps) {
       : repo === '' ? <p>Choose a repository to see its Discord threads.</p>
       : !repos.includes(repo) ? <ReadError kind="not-found" />
       : <Repository key={repo} {...props} modules={modules} offline={offline} signedOut={signedOut}
-          login={login} signOut={() => setExpired(true)} />}
+          signOut={() => setExpired(true)} />}
   </section>
 }
 

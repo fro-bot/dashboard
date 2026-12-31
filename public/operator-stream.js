@@ -4895,7 +4895,7 @@ export function initOperatorStream(opts) {
     if (!wasTerminal) recordFinishedRun()
     const entry = state.runs[runId]
     if (!aborted && !wasTerminal && entry?.terminal === true) {
-      opts.onTerminal?.(entry.status, entry.reasonLabel, Boolean(entry.outputText))
+      opts.onTerminal?.(entry.status, entry.reasonLabel, entry.outputText ?? '')
     }
     // Trigger reconcile when the stream first goes live (or re-goes live after reconnect).
     // This is the one-shot GET on (re)connect.

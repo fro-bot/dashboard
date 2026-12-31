@@ -36,11 +36,27 @@ interface ConversationProps extends Workspace {
 }
 
 type Page = Extract<ThreadMessagesResult, {kind: 'ok'}>
-type End = {readonly id: string; readonly label: string; readonly expectReply: boolean}
+type End = {readonly id: string; readonly label: string; readonly beginning: string}
 
-function Message({message, login, modules}: Pick<Workspace, 'modules' | 'login'> & {readonly message: ThreadMessage}) {
+// Discord supplies no run ID on a message. Compare only after the most recent
+// human prompt; if it is outside this page, keep the live text rather than guess.
+function replies(messages: readonly ThreadMessage[]) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.bot === false) return messages.slice(i + 1)
+  }
+  return []
+}
+
+function beginning(text: string) {
+  return text.normalize().trim().replace(/\s+/gu, ' ').slice(0, 120)
+}
+
+function Files({names}: {readonly names: readonly string[]}) {
+  return names.map((name, i) => <p key={i}>File in Discord: <code>{name}</code></p>)
+}
+
+function Message({message, modules}: Pick<Workspace, 'modules'> & {readonly message: ThreadMessage}) {
   const body = useRef<HTMLDivElement>(null)
-  const who = message.bot ? 'bot' : login && message.author === login ? 'you' : 'person'
   useLayoutEffect(() => {
     const node = body.current
     if (!node) return
@@ -50,21 +66,20 @@ function Message({message, login, modules}: Pick<Workspace, 'modules' | 'login'>
       node.textContent = 'Message could not be formatted. Read it in Discord.'
     }
   }, [message.text, modules])
-  return <article className="session-message" data-who={who}>
+  return <article className="session-message" data-who={message.bot ? 'bot' : 'person'}>
     <header>
-      <strong>{who === 'you' ? 'You' : who === 'bot' ? 'Fro Bot' : <bdi>{message.author}</bdi>}</strong>
-      {who === 'you' && <span title="Display name matches your GitHub login">@{message.author}</span>}
-      {who === 'person' && <span>Discord</span>}
+      <strong>{message.bot ? 'Fro Bot' : <>@<bdi>{message.author}</bdi></>}</strong>
       {stamp(message.sentAt)}
     </header>
     <div ref={body} data-output-view="rendered" />
     {!message.text && !message.attachments.length && <p>Message content unavailable.</p>}
-    {message.attachments.map((name, i) => <p key={i}>File in Discord: <code>{name}</code></p>)}
+    <Files names={message.attachments} />
   </article>
 }
 
-function LiveTurn({runId, modules, endpointBase, fixtureSessionId, finish}: Pick<Workspace, 'modules' | 'endpointBase' | 'fixtureSessionId'> & {
+function LiveTurn({runId, modules, endpointBase, fixtureSessionId, finish, file}: Pick<Workspace, 'modules' | 'endpointBase' | 'fixtureSessionId'> & {
   readonly runId: string
+  readonly file?: ThreadMessage
   readonly finish: (end: End) => void
 }) {
   const root = useRef<HTMLElement>(null)
@@ -76,7 +91,7 @@ function LiveTurn({runId, modules, endpointBase, fixtureSessionId, finish}: Pick
       ...discoverCardStreamTargets(runId, node),
       statusEl: node.querySelector('[data-role="run-status"]'),
       noticeEl: node.querySelector('[data-role="stream-status"]'),
-      onTerminal: (status, reason, hasOutput) => finish({id: runId, expectReply: status === 'succeeded' && hasOutput, label: status === 'failed'
+      onTerminal: (status, reason, output) => finish({id: runId, beginning: beginning(output), label: status === 'failed'
         ? `Turn failed${reason ? `: ${reason}` : ''}` : status === 'cancelled' ? 'Turn cancelled' : 'Turn finished'}),
     })
     return () => handle.close()
@@ -88,6 +103,7 @@ function LiveTurn({runId, modules, endpointBase, fixtureSessionId, finish}: Pick
     <div data-role="run-reason" />
     <div data-role="run-waiting" hidden />
     <div data-role="run-output" hidden />
+    {file && <Files names={file.attachments} />}
     <div data-role="run-output-coalesced" hidden />
     <div data-role="run-approvals" hidden />
     <div data-role="run-questions" hidden />
@@ -136,17 +152,23 @@ export function Conversation(props: ConversationProps) {
   const scroll = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
   const prepend = useRef(0)
-  const current = runId ?? waiting?.id
+  const current = runId ?? end?.id
   const ending = end?.id === current ? end : undefined
+  const file = ending && page && !signedOut ? replies(page.messages).find(m => !m.text && m.attachments.length) : undefined
   const finish = useCallback((result: End) => {
     setOlder(undefined)
     setEnd(result)
+    setRefresh(n => n + 1)
   }, [])
   const tooLong = modules.launch.isPromptTooLong(draft)
   const disabled = signedOut || offline || sending || closed || tooLong || !draft.trim() || (!fresh && !page)
 
   useLayoutEffect(() => {
-    alive.current = true
+    alive.current = !signedOut
+    return () => { alive.current = false }
+  }, [signedOut])
+
+  useLayoutEffect(() => {
     document.documentElement.scrollTop = 0
     heading.current?.focus()
     const node = scroll.current
@@ -155,7 +177,6 @@ export function Conversation(props: ConversationProps) {
     })
     if (node?.firstElementChild) observer?.observe(node.firstElementChild)
     return () => {
-      alive.current = false
       observer?.disconnect()
     }
   }, [])
@@ -168,8 +189,8 @@ export function Conversation(props: ConversationProps) {
     prepend.current = 0
   }, [page, runId])
 
-  // Keep the final paint until a successful read. The history and live turn then
-  // change in the same commit. A superseded page can never paint over a newer read.
+  // Only a matching reply replaces the final paint. A superseded page can never
+  // paint over a newer read, and the history and live turn change in one commit.
   useEffect(() => {
     if (fresh || signedOut) return
     const controller = new AbortController()
@@ -185,27 +206,35 @@ export function Conversation(props: ConversationProps) {
       }
       if (before) prepend.current = scroll.current?.scrollHeight ?? 0
       setReadError(undefined)
-      setPage(old => merge(old, result, Boolean(before)))
+      const next = merge(page, result, Boolean(before))
+      setPage(next)
       if (ending && !before) {
-        if (ending.expectReply && !result.messages.at(-1)?.bot) {
+        props.onStored(ending.id)
+        const candidates = replies(next.messages)
+        if (ending.beginning && !candidates.some(m => beginning(m.text).startsWith(ending.beginning))) {
           setWaiting(ending)
-          setNote('Turn finished. Waiting for Discord. Refresh to check again.')
+          setNote(candidates.some(m => m.attachments.length) ? `${ending.label}. Full output shown here.`
+            : `${ending.label}. Waiting for Discord. Refresh to check again.`)
           return
         }
         setWaiting(undefined)
-        props.onStored(ending.id)
+        setEnd(undefined)
         setNote(ending.label)
       }
     })
     return () => controller.abort()
-  }, [repo, threadId, endpointBase, refresh, older, end, signedOut])
+  }, [repo, threadId, endpointBase, refresh, older, signedOut])
 
   // A terminal frame can beat the Discord post. One delayed recheck, never a polling loop.
+  const checked = useRef<string | undefined>(undefined)
   useEffect(() => {
-    if (!waiting || waiting !== ending || older || offline || readError) return
-    const timer = setTimeout(() => setRefresh(n => n + 1), 6000)
+    if (!waiting || checked.current === waiting.id || waiting !== ending || older || offline || readError || signedOut) return
+    const timer = setTimeout(() => {
+      checked.current = waiting.id
+      setRefresh(n => n + 1)
+    }, 6000)
     return () => clearTimeout(timer)
-  }, [waiting, ending, older, offline, readError])
+  }, [waiting, ending, older, offline, readError, signedOut])
 
   function reload(before?: string) {
     setOlder(before)
@@ -240,6 +269,7 @@ export function Conversation(props: ConversationProps) {
         return
       }
       pinned.current = true
+      setEnd(undefined)
       setWaiting(undefined)
       setNote(answer.runId === runId ? 'Message joined the waiting turn.' : 'Message sent.')
       props.onLaunch(id, answer.runId)
@@ -267,8 +297,8 @@ export function Conversation(props: ConversationProps) {
         {page?.nextCursor && <div className="session-earlier">Earlier messages not shown. <button className="session-action" disabled={busy || offline || signedOut}
           onClick={() => reload(page.nextCursor)}>Older messages</button></div>}
         {page && !page.nextCursor && !page.messages.length && <p>No messages to show.</p>}
-        {page?.messages.map(message => <Message key={message.messageId} modules={modules} login={props.login} message={message} />)}
-        {current && !signedOut && <LiveTurn key={current} {...props} runId={current} finish={finish} />}
+        {page?.messages.map(message => message !== file && <Message key={message.messageId} modules={modules} message={message} />)}
+        {current && !signedOut && <LiveTurn key={current} {...props} runId={current} finish={finish} file={file} />}
       </div>
     </div>
     <form onSubmit={event => { event.preventDefault(); void send() }}>

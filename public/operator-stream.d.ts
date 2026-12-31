@@ -914,7 +914,7 @@ export interface ApprovalClient {
 
 export interface InitOptions {
   readonly renderOnly?: boolean
-  readonly onTerminal?: (status: string, reason: string | undefined, hasOutput: boolean) => void
+  readonly onTerminal?: (status: string, reason: string | undefined, output: string) => void
   readonly runId: string
   readonly statusEl: Element | null
   readonly noticeEl: Element | null
