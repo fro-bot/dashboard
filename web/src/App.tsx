@@ -1,6 +1,8 @@
 import {useEffect, useState, useCallback} from 'react'
 import {flushSync} from 'react-dom'
-import {requestRunJump} from './operator/runtime.ts'
+import {requestRunJump, type SessionRun} from './operator/runtime.ts'
+import {currentSession, seedSessionHistory, sessionUrl} from './operator/session-location.ts'
+import {Sessions} from './views/Sessions.tsx'
 import {parseOpenRunMessage} from './push/open-run-message.ts'
 import {AppShell, type AppView} from './shell/AppShell.tsx'
 import {Operator} from './views/Operator.tsx'
@@ -36,7 +38,10 @@ export default function App() {
     const route = currentWikiRoute()
     return route.kind === 'page' ? route.id : null
   })
-  const [currentView, setCurrentView] = useState<AppView>(() => (currentWikiRoute().kind === 'other' ? 'operator' : 'wiki'))
+  const [session, setSession] = useState(currentSession)
+  const [runs, setRuns] = useState<readonly SessionRun[]>([])
+  const [drafts] = useState(() => new Map<string, string>())
+  const [currentView, setCurrentView] = useState<AppView>(() => session ? 'sessions' : currentWikiRoute().kind === 'other' ? 'operator' : 'wiki')
   const [unreadCount, setUnreadCount] = useState(0)
 
   useEffect(() => {
@@ -82,18 +87,26 @@ export default function App() {
     }
   }, [pollUnreadCount])
 
-  // Show a view. Only the wiki owns a URL: /wiki for the list, /wiki/<id> for a page. Leaving it pushes
-  // back the URL the operator view had, hash included, and the Wiki entry always lands on the list.
+  const openSession = useCallback((repo: string, threadId?: string, replace = false) => {
+    const url = sessionUrl(repo, threadId)
+    if (replace) history.replaceState({session: true}, '', url)
+    else history.pushState({session: true}, '', url)
+    setSession({repo, threadId})
+    setCurrentView('sessions')
+  }, [])
+
   // A wiki page with unsaved edits holds a navigation guard: the operator is asked first, and a refusal
   // changes nothing (returns false). The list link, the nav, and the OPEN_RUN handler all come through here.
   const showView = useCallback((view: AppView): boolean => {
     if (!confirmLeaveWiki(null)) return false
     if (view === 'wiki') showWikiList()
+    else if (view === 'sessions') openSession(currentSession()?.repo ?? '')
+    else if (currentSession()) history.pushState(null, '', '/')
     else leaveWikiUrl()
     setWikiPageId(null)
     setCurrentView(view)
     return true
-  }, [])
+  }, [openSession])
 
   const openWikiPage = useCallback((pageId: string) => {
     if (!confirmLeaveWiki({kind: 'page', id: pageId})) return
@@ -107,6 +120,7 @@ export default function App() {
   // is undone by putting the guarded page's URL back.
   useEffect(() => {
     seedWikiHistory()
+    seedSessionHistory()
     return onWikiPopState(route => {
       if (!confirmLeaveWiki(route)) {
         restoreGuardedPage()
@@ -114,7 +128,9 @@ export default function App() {
       }
       if (route.kind === 'other') {
         setWikiPageId(null)
-        setCurrentView(view => (view === 'wiki' ? 'operator' : view))
+        const next = currentSession()
+        setSession(next)
+        setCurrentView(view => next ? 'sessions' : view === 'wiki' || view === 'sessions' ? 'operator' : view)
         return
       }
       setWikiPageId(route.kind === 'page' ? route.id : null)
@@ -166,6 +182,7 @@ export default function App() {
     >
       <div style={{ display: currentView === 'operator' ? 'block' : 'none' }}>
         <Operator
+          onRuns={setRuns}
           state={fixtureDetectionSettled ? operatorState : 'loading'}
           onRuntimeStateChange={setOperatorState}
           fixtureMode={fixtureState?.fixtureMode}
@@ -175,6 +192,12 @@ export default function App() {
         />
       </div>
       
+      {currentView === 'sessions' && session && (fixtureDetectionSettled ? (
+        <Sessions route={session} navigate={openSession} runs={runs} drafts={drafts}
+          signedOut={operatorState === 'auth-required'} endpointBase={fixtureState?.fixtureEndpointBase}
+          fixtureSessionId={fixtureState?.fixtureSessionId} />
+      ) : <p role="status">Loading sessions…</p>)}
+
       {currentView === 'listener' && (
         <ListenerChannel />
       )}

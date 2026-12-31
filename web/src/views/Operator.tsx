@@ -22,9 +22,11 @@
  */
 
 import {useEffect, useRef, useState} from 'react'
+import {createPortal} from 'react-dom'
+import {sessionUrl} from '../operator/session-location.ts'
 import {getStateActionReason, getStateDetail, getStateHeadline, getStateRecoveryHint, LISTING_FAILURE_COPY} from '../operator/copy.ts'
 import {clearFinishedRunCache, createOperatorRuntime} from '../operator/runtime.ts'
-import type {OperatorRuntimeHandle} from '../operator/runtime.ts'
+import type {OperatorRuntimeHandle, OperatorRuntimeOptions} from '../operator/runtime.ts'
 import {navigateToGatewaySignIn} from '../operator/sign-in-recovery.ts'
 import {isActionDisabled} from '../operator/state.ts'
 import type {OperatorState} from '../operator/state.ts'
@@ -64,6 +66,7 @@ const QUESTION_FIXTURE_SCENARIOS: readonly {readonly value: string; readonly lab
   : []
 
 interface OperatorProps {
+  readonly onRuns?: OperatorRuntimeOptions['onRuns']
   /** Current operator state from the canonical classifier. Defaults to `loading`. */
   readonly state?: OperatorState
   /**
@@ -90,7 +93,7 @@ interface OperatorProps {
   readonly isActive?: boolean
 }
 
-export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, fixtureEndpointBase, fixtureSessionId, isActive = true}: OperatorProps) {
+export function Operator({state = 'loading', onRuntimeStateChange, onRuns, fixtureMode, fixtureEndpointBase, fixtureSessionId, isActive = true}: OperatorProps) {
   const headline = getStateHeadline(state)
   const detail = getStateDetail(state)
   const actionReason = getStateActionReason(state)
@@ -105,6 +108,7 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
   scenarioRef.current = scenario
 
   const contentRef = useRef<HTMLDivElement>(null)
+  const [links, setLinks] = useState<readonly {card: Element; url: string; runId: string}[]>([])
   const runtimeHandleRef = useRef<OperatorRuntimeHandle | null>(null)
   // Stable ref for the callback so effect does not re-run on callback identity changes
   const onRuntimeStateChangeRef = useRef(onRuntimeStateChange)
@@ -231,6 +235,16 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
     }
 
     const handle = createOperatorRuntime({
+      onRuns: runs => {
+        onRuns?.(runs)
+        // Navigation belongs to React, not to the stream's output DOM. The index
+        // has applied its diff before this callback, including optimistic cards.
+        setLinks(runs.flatMap(({repo, threadId, runId}) => {
+          if (!threadId || !/^[\w-]+\/[\w.-]+$/.test(repo)) return []
+          const card = container.querySelector(`[data-run-id="${CSS.escape(runId)}"]`)
+          return card ? [{card, url: sessionUrl(repo, threadId), runId}] : []
+        }))
+      },
       container,
       onStateChange: (newState) => {
         onRuntimeStateChangeRef.current?.(newState)
@@ -247,7 +261,7 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
       handle.cleanup()
       runtimeHandleRef.current = null
     }
-  }, [state, fixtureMode, fixtureEndpointBase, fixtureSessionId])
+  }, [state, fixtureMode, fixtureEndpointBase, fixtureSessionId, onRuns])
 
   // One status region: inside the open drawer, else above Recent Runs, so a result that settles while
   // the drawer is closed stays visible.
@@ -341,6 +355,7 @@ export function Operator({state = 'loading', onRuntimeStateChange, fixtureMode, 
           ref={contentRef}
           data-testid="operator-content"
         >
+          {links.map(({card, url, runId}) => createPortal(<a className="run-session" href={url}>Open session</a>, card, runId))}
           {!isLaunchOpen && dispatchStatus}
           <section
             data-testid="recent-runs-section"

@@ -111,7 +111,7 @@ export function showWikiList(win: Host = host()): void {
   if (route.kind === 'list') return
   if (route.kind === 'other') {
     const {pathname, search, hash} = win.location
-    returnUrl = `${pathname}${search}${hash}`
+    returnUrl = hash.startsWith('#/sessions') ? '/' : `${pathname}${search}${hash}`
   }
   win.history.pushState(null, '', WIKI_LIST_URL)
 }

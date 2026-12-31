@@ -1,0 +1,202 @@
+import {act, fireEvent, render, screen, waitFor} from '@testing-library/react'
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
+import App from '../App.tsx'
+import {PINNED_CONTRACT_VERSION} from '../../../public/operator-stream.js'
+import {setOutputRendererLoader} from '../operator/renderer-source.ts'
+
+const repo = 'owner/project'
+const route = `/#/sessions/${repo}`
+const thread = {name: 'Release <b>check</b>', threadId: '12', archived: true, lastActivityAt: '2026-01-01T00:00:00Z'}
+const message = {author: 'sam', text: '**test**', bot: false, messageId: '1', sentAt: thread.lastActivityAt, attachments: []}
+const run = {repo, runId: 'run-1', threadId: '12', status: 'running', createdAt: thread.lastActivityAt}
+const posts: unknown[] = []
+let streams: Map<string, ReadableStreamDefaultController<Uint8Array>>
+let launch: Response
+let historyStatus: number
+let running: boolean
+let finished: boolean
+
+function frame(event: string, data: unknown) {
+  return new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+}
+
+beforeEach(() => {
+  setOutputRendererLoader()
+  history.replaceState(null, '', route)
+  posts.length = 0
+  streams = new Map()
+  launch = Response.json({runId: 'run-1', threadId: '12'}, {status: 202})
+  historyStatus = 200
+  running = false
+  finished = false
+  vi.stubGlobal('matchMedia', () => ({matches: false, addEventListener() {}, removeEventListener() {}}))
+  vi.doMock('/static/operator-launch.js?manual=1', () => import('../../../public/operator-launch.js'))
+  vi.doMock('/static/operator-stream.js?manual=1', () => import('../../../public/operator-stream.js'))
+  vi.doMock('/static/operator-run-index.js?manual=1', () => import('../../../public/operator-run-index.js'))
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/operator/repos') return Response.json([{owner: 'owner', repo: 'project'}])
+    if (url === '/operator/session') return Response.json({login: 'sam'})
+    if (url.endsWith('/csrf')) return Response.json({csrfToken: 'test'})
+    if (url === '/operator/runs') {
+      if (init?.method !== 'POST') return Response.json({runs: running ? [run] : []})
+      posts.push(JSON.parse(String(init.body)))
+      return launch
+    }
+    if (url.endsWith('/threads')) return Response.json({threads: [thread], truncated: true})
+    if (url.includes('/messages')) {
+      if (historyStatus !== 200) return Response.json({reason: 'discord-unavailable'}, {status: historyStatus})
+      const older = url.endsWith('?before=1')
+      return Response.json({...thread, messages: older ? [{...message, messageId: '0', author: 'pat', text: 'Earlier'}]
+        : [message, ...(finished ? [{...message, bot: true, messageId: '2', text: 'Stored reply'}] : [])],
+      nextCursor: older ? undefined : '1'})
+    }
+    if (url.endsWith('/stream')) {
+      return new Response(new ReadableStream({start(controller) {
+        streams.set(url, controller)
+        controller.enqueue(frame('ready', {contractVersion: PINNED_CONTRACT_VERSION}))
+        controller.enqueue(frame('status', status('running')))
+      }}), {headers: {'content-type': 'text/event-stream'}})
+    }
+    if (url.endsWith('/approvals')) return Response.json({approvals: []})
+    return Response.json({}, {status: 404})
+  })
+})
+
+function status(state: string) {
+  return {runId: run.runId, entityRef: repo, surface: 'web', phase: state === 'running' ? 'EXECUTING' : 'COMPLETED',
+    status: state, startedAt: run.createdAt, stale: false}
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.doUnmock('/static/operator-launch.js?manual=1')
+  vi.doUnmock('/static/operator-stream.js?manual=1')
+  vi.doUnmock('/static/operator-run-index.js?manual=1')
+  history.replaceState(null, '', '/')
+})
+
+async function open() {
+  render(<App />)
+  const link = await screen.findByRole('link', {name: /Release <b>/})
+  fireEvent.click(link)
+  await screen.findByText('test', {selector: 'strong'})
+  return link
+}
+
+function write() {
+  fireEvent.change(screen.getByRole('textbox', {name: 'Message'}), {target: {value: 'Ship it'}})
+}
+
+describe('Sessions', () => {
+  it('reads a cut list, opens formatted history, pages back, restores focus and the draft', async () => {
+    const link = await open()
+    expect(screen.getByText(/older sessions are missing/i)).toBeVisible()
+    expect(screen.getByRole('heading', {name: thread.name})).toHaveFocus()
+    expect(screen.getByText('You')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', {name: 'Older messages'}))
+    expect(await screen.findByText('Earlier')).toBeVisible()
+    expect(screen.getByText('pat')).toBeVisible()
+    write()
+    await act(async () => history.back())
+    await waitFor(() => expect(link).toHaveFocus())
+    fireEvent.click(link)
+    expect(await screen.findByDisplayValue('Ship it')).toBeVisible()
+  })
+
+  it('starts without a thread ID and opens the returned conversation', async () => {
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', {name: 'New session'}))
+    write()
+    fireEvent.click(screen.getByRole('button', {name: 'Start session'}))
+    await waitFor(() => expect(location.hash).toBe(`#/sessions/${repo}/12`))
+    expect(posts[0]).toMatchObject({repo, prompt: 'Ship it'})
+    expect(posts[0]).not.toHaveProperty('threadId')
+    expect(await screen.findByText('test', {selector: 'strong'})).toBeVisible()
+  })
+
+  it('joins the existing turn even without a returned thread ID, then replaces live output once', async () => {
+    running = true
+    launch = Response.json({runId: 'run-1'})
+    await open()
+    const url = '/operator/runs/run-1/stream'
+    await waitFor(() => expect(streams.has(url)).toBe(true))
+    const stream = streams.get(url)
+    write()
+    fireEvent.click(screen.getByRole('button', {name: 'Send'}))
+    expect(await screen.findByText(/joined/i)).toBeVisible()
+    expect(posts[0]).toMatchObject({repo, threadId: '12', prompt: 'Ship it'})
+    expect(streams.get(url)).toBe(stream)
+    stream?.enqueue(frame('output', {runId: 'run-1', text: 'Live reply', final: false, seq: 0}))
+    await screen.findByText('Live reply')
+    finished = true
+    stream?.enqueue(frame('status', status('succeeded')))
+    expect(await screen.findByText('Stored reply')).toBeVisible()
+    expect(screen.queryByText('Live reply')).toBeNull()
+    expect(screen.getAllByText('test', {selector: 'strong'})).toHaveLength(1)
+  })
+
+  it.each([
+    [404, {}, /repository or session/i], [409, {reason: 'thread-closed'}, /session is closed/i],
+    [503, {error: 'unavailable', reason: 'discord-unavailable'}, /Discord is unavailable/i],
+    [503, {error: 'unavailable'}, /capacity or shutting down/i], [429, {}, /minute/i],
+    [401, {}, /signed out/i], [502, {}, /unconfirmed/i], [400, {reason: 'prompt-too-long'}, /too long/i],
+    [400, {error: 'prompt is required'}, /message is required/i],
+  ] as const)('keeps a draft after %s %j', async (code, body, copy) => {
+    launch = Response.json(body, {status: code})
+    await open()
+    write()
+    fireEvent.click(screen.getByRole('button', {name: 'Send'}))
+    expect(await screen.findByText(copy)).toBeVisible()
+    expect(screen.getByDisplayValue('Ship it')).toBeVisible()
+  })
+
+  it('opens from Runs and does not turn a failed read into an empty history', async () => {
+    history.replaceState(null, '', '/')
+    running = true
+    historyStatus = 503
+    render(<App />)
+    fireEvent.click(await screen.findByRole('link', {name: 'Open session'}))
+    expect(await screen.findByText(/Discord is unavailable/i)).toBeVisible()
+    historyStatus = 200
+    fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
+    expect(await screen.findByText('test', {selector: 'strong'})).toBeVisible()
+  })
+
+  it('keeps a finished answer until Discord has the message', async () => {
+    running = true
+    await open()
+    const stream = streams.get('/operator/runs/run-1/stream')
+    stream?.enqueue(frame('output', {runId: run.runId, text: 'Last output', final: true, seq: 0}))
+    await screen.findByText('Last output')
+    stream?.enqueue(frame('status', status('succeeded')))
+    await screen.findByText(/waiting for Discord/i)
+    expect(screen.getByText('Last output')).toBeVisible()
+    finished = true
+    fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
+    await screen.findByText('Stored reply')
+    expect(screen.queryByText('Last output')).toBeNull()
+  })
+
+  it('resumes a repeat from the run listing when a new launch omitted the thread', async () => {
+    launch = Response.json({runId: run.runId})
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', {name: 'New session'}))
+    running = true
+    write()
+    fireEvent.click(screen.getByRole('button', {name: 'Start session'}))
+    await screen.findByRole('heading', {name: thread.name})
+    expect(location.hash).toBe(`#/sessions/${repo}/12`)
+  })
+
+  it('keeps a draft offline, then enables sending after reconnect', async () => {
+    await open()
+    write()
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    fireEvent(window, new Event('offline'))
+    expect(screen.getByRole('button', {name: 'Send'})).toBeDisabled()
+    online.mockRestore()
+    fireEvent(window, new Event('online'))
+    expect(screen.getByRole('button', {name: 'Send'})).toBeEnabled()
+    expect(screen.getByDisplayValue('Ship it')).toBeVisible()
+  })
+})

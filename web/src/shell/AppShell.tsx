@@ -46,7 +46,7 @@ function redirectToLogin(): void {
 }
 
 /** The views the shell can show. App holds the current one in state; there is no router. */
-export type AppView = 'operator' | 'listener' | 'wiki'
+export type AppView = 'operator' | 'sessions' | 'listener' | 'wiki'
 
 type Theme = 'dark' | 'light'
 
@@ -209,7 +209,7 @@ export function AppShell({
             justifyContent: 'space-between',
             gap: 'var(--space-4)',
           }}
-            className="sm:px-6 md:px-8 lg:px-10"
+            className="app-nav-frame sm:px-6 md:px-8 lg:px-10"
         >
           <a
             href="/"
@@ -278,6 +278,10 @@ export function AppShell({
                 }}
               >
                 Runs
+              </button>
+              <button type="button" className="app-nav-button" onClick={() => onNavigate?.('sessions')}
+                aria-current={currentView === 'sessions' ? 'page' : undefined}>
+                Sessions
               </button>
               <button
                 type="button"
@@ -393,11 +397,13 @@ export function AppShell({
         }}
         className="sm:px-6 md:px-8 lg:px-10"
       >
+        <div hidden={currentView === 'sessions'}>
         <Notifications
           pushEndpointBase={pushEndpointBase}
           pushConfigReady={pushConfigReady}
           pushFixtureSessionId={pushFixtureSessionId}
         />
+        </div>
         {children}
       </main>
 
