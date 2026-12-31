@@ -134,6 +134,7 @@ export declare function streamModuleSpecifier(): string
  * dev-mode launches.
  */
 export declare function buildLaunchClient(opts?: {
+  readonly onSignedOut?: () => void
   readonly endpointBase?: string
   /** Called at submit time to get the current scenario; not frozen at init. */
   readonly getScenario?: () => string
@@ -171,7 +172,7 @@ export declare function initOperatorLaunch(opts?: {
   /** Called at submit time to get the current scenario; not frozen at init. */
   readonly getScenario?: () => string
   readonly fixtureSessionId?: string
-  readonly onRunLaunched?: (runId: string, card: HTMLElement) => void
+  readonly onRunLaunched?: (runId: string, card: HTMLElement, threadId?: string) => void
 }): Promise<void>
 
 /**

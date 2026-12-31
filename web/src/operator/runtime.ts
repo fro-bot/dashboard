@@ -25,6 +25,7 @@
  */
 
 import {RUN_ID_PATTERN} from './run-id.ts'
+import {currentSession} from './session-location.ts'
 import {validateDynamicId} from './validate-dynamic-id.ts'
 import type * as LaunchModule from '../../../public/operator-launch.js'
 import type * as RunIndexModule from '../../../public/operator-run-index.js'
@@ -58,7 +59,7 @@ type StreamTargetEl = HTMLElement & {hidden: boolean}
  * same discovery logic — a test that re-implements this lookup proves nothing
  * about whether production actually wires the elements.
  */
-export function discoverCardStreamTargets(runId: string): {
+export function discoverCardStreamTargets(runId: string, container?: Element): {
   outputEl: StreamTargetEl | null
   toolsEl: StreamTargetEl | null
   coalescedEl: StreamTargetEl | null
@@ -72,9 +73,9 @@ export function discoverCardStreamTargets(runId: string): {
   timeEl: HTMLElement | null
   waitingEl: StreamTargetEl | null
 } {
-  const card = typeof document !== 'undefined'
+  const card = container ?? (typeof document !== 'undefined'
     ? document.querySelector(`[data-run-id="${CSS.escape(runId)}"]`)
-    : null
+    : null)
   return {
     outputEl: card?.querySelector<StreamTargetEl>('[data-role="run-output"]') ?? null,
     toolsEl: card?.querySelector<StreamTargetEl>('[data-role="run-output-tools"]') ?? null,
@@ -160,6 +161,7 @@ export interface RepoListError {
 }
 
 export interface OperatorRuntimeOptions {
+  readonly onRuns?: (runs: readonly SessionRun[]) => void
   readonly container: HTMLElement
   readonly onStateChange: (state: OperatorState) => void
   /**
@@ -260,6 +262,19 @@ export function classifyRepoListError(error: RepoListError): OperatorState {
 const _streamSpecifier = '/static/operator-stream.js' + '?manual=1'
 const _launchSpecifier = '/static/operator-launch.js' + '?manual=1'
 const _runIndexSpecifier = '/static/operator-run-index.js' + '?manual=1'
+
+export type SessionRun = Pick<RunIndexModule.RunSafeView, 'repo' | 'threadId' | 'status' | 'runId'>
+
+export async function sessionModules() {
+  const [launch, stream, index, render] = await Promise.all([
+    import(/* @vite-ignore */ _launchSpecifier) as Promise<typeof LaunchModule>,
+    import(/* @vite-ignore */ _streamSpecifier) as Promise<typeof StreamModule>,
+    import(/* @vite-ignore */ _runIndexSpecifier) as Promise<typeof RunIndexModule>,
+    loadOutputRenderer(),
+  ])
+  if (!render) throw new Error('Renderer unavailable')
+  return {launch, stream, index, render}
+}
 
 // Active-stream state owned by the runtime seam.
 // Only one stream is active at a time; switching cards closes the prior handle first.
@@ -419,7 +434,7 @@ function _waitForRefreshOrCap(refresh: Promise<boolean>): {settled: Promise<void
 function _writeRunHash(runId: string): void {
   if (typeof location === 'undefined') return
   try {
-    location.hash = runId
+    if (!currentSession()) location.hash = runId
   } catch {
     // ignore — hash write failures are non-fatal (e.g. unsupported environment)
   }
@@ -429,7 +444,7 @@ function _writeRunHash(runId: string): void {
 function _clearRunHash(): void {
   if (typeof location === 'undefined') return
   try {
-    if (location.hash !== '') {
+    if (location.hash !== '' && !currentSession()) {
       history.replaceState(null, '', location.pathname + location.search)
     }
   } catch {
@@ -471,6 +486,7 @@ function _closeActiveStream(): void {
 }
 
 async function defaultRuntimeLoader(opts?: {
+  onRuns?: OperatorRuntimeOptions['onRuns']
   endpointBase?: string
   fixtureSessionId?: string
   getScenario?: () => string
@@ -936,9 +952,13 @@ async function defaultRuntimeLoader(opts?: {
     }
   }
 
-  const onRunLaunched = (runId: string, card: HTMLElement) => {
+  const onRunLaunched = (runId: string, card: HTMLElement, threadId?: string) => {
     // A launch can resolve after cleanup or sign-out; this runtime no longer owns a stream or the hash.
     if (disposed || authRequired) return
+    const repo = card.querySelector('[data-role="run-repo"]')?.textContent
+    if (repo && threadId) {
+      opts?.onRuns?.([{runId, repo, threadId, status: 'queued'}, ...recent])
+    }
     const statusEl = card.querySelector('[data-role="run-status"]') ?? null
     const noticeEl = typeof document !== 'undefined'
       ? document.querySelector('[data-role="stream-status"]')
@@ -1041,7 +1061,12 @@ async function defaultRuntimeLoader(opts?: {
   // crosses into the run-index module at all.
   // A record stays only while its run is in the latest list the page applied: the run index reports
   // the fetched IDs (not the cards left in the DOM, which include protected ones the list dropped).
-  const onListApplied = (runIds: readonly string[]) => streamMod.pruneFinishedRuns(runIds, opts?.fixtureSessionId)
+  let recent: readonly SessionRun[] = []
+  const onListApplied = (runIds: readonly string[], views: readonly SessionRun[] = []) => {
+    streamMod.pruneFinishedRuns(runIds, opts?.fixtureSessionId)
+    recent = views
+    opts?.onRuns?.(recent)
+  }
   const runIndexOpts = opts?.endpointBase !== undefined
     ? {endpointBase: opts.endpointBase, fixtureSessionId: opts.fixtureSessionId, onSelectRun, restoreRunId, onRestoreRun, onRestoreMiss, onAuthRequired, onListApplied}
     : {onSelectRun, restoreRunId, onRestoreRun, onRestoreMiss, onAuthRequired, onListApplied}
@@ -1149,7 +1174,7 @@ export function createOperatorRuntime(opts: OperatorRuntimeOptions): OperatorRun
   // unrequested field. The default loader needs it independent of fixture mode so
   // a stale-auth reload (auth re-classification on the /operator/runs restore fetch)
   // can report auth-required back to the shell.
-  const loader = _runtimeLoader ?? ((loaderOpts?: Parameters<typeof defaultRuntimeLoader>[0]) => defaultRuntimeLoader({...loaderOpts, onStateChange, isMounted: () => mounted}))
+  const loader = _runtimeLoader ?? ((loaderOpts?: Parameters<typeof defaultRuntimeLoader>[0]) => defaultRuntimeLoader({...loaderOpts, onStateChange, onRuns: opts.onRuns, isMounted: () => mounted}))
 
   // Build loader options: only pass fixture context in fixture mode (dev builds only).
   // Production bundles must not contain fixture route strings.

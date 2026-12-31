@@ -4368,7 +4368,7 @@ export function initOperatorStream(opts) {
     }
     let view = 'raw'
     if (unavailable) view = 'unavailable'
-    else if (outputRenderer !== undefined && outputViewPreference === 'rendered' && !renderFailed) view = 'rendered'
+    else if (outputRenderer !== undefined && (opts.renderOnly || outputViewPreference === 'rendered') && !renderFailed) view = 'rendered'
 
     if (paintedOutput !== null && paintedOutput.text === text && paintedOutput.unavailable === unavailable && paintedOutput.view === view) return
 
@@ -4601,7 +4601,7 @@ export function initOperatorStream(opts) {
         const effectiveStatus = getEffectiveStatus(runEntry)
         // Render label from local map, never the raw wire string into textContent
         const label = STATUS_LABELS[effectiveStatus] ?? ''
-        statusEl.textContent = label
+        if (statusEl.textContent !== label) statusEl.textContent = label
         // Update status class for styling — use allowlisted status value (no whitespace)
         statusEl.className = statusEl.className.replaceAll(/\bstatus-\S+/g, '')
         statusEl.classList.add(`status-${effectiveStatus.replaceAll('_', '-')}`)
@@ -4893,6 +4893,10 @@ export function initOperatorStream(opts) {
     updateDOM()
     // The run's first terminal entry is the only moment worth recording: a terminal run never changes.
     if (!wasTerminal) recordFinishedRun()
+    const entry = state.runs[runId]
+    if (!aborted && !wasTerminal && entry?.terminal === true) {
+      opts.onTerminal?.(entry.status, entry.reasonLabel, Boolean(entry.outputText))
+    }
     // Trigger reconcile when the stream first goes live (or re-goes live after reconnect).
     // This is the one-shot GET on (re)connect.
     if (prevConnection !== 'live' && state.connection === 'live') {

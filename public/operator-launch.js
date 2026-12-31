@@ -405,12 +405,15 @@ export function buildLaunchClient(opts) {
   const getScenario = opts?.getScenario
   const fixtureSessionId = opts?.fixtureSessionId
 
-  const browserFetch = (input, init) =>
-    globalThis.fetch(input, {
+  const browserFetch = async (input, init) => {
+    const response = await globalThis.fetch(input, {
       ...init,
       credentials: 'include',
       redirect: 'error',
     })
+    if (response.status === 401 || response.status === 403) opts?.onSignedOut?.()
+    return response
+  }
 
   // Run one request under a single deadline that covers the headers AND the body read. The timer
   // rejects first and then aborts the fetch, so a body that never settles (stalled, or ignoring the
@@ -1277,7 +1280,7 @@ export async function initOperatorLaunch(opts) {
           if (typeof onRunLaunched === 'function') {
             // Delegate stream attachment to the runtime seam (centralized ownership).
             // The runtime seam will close any prior stream and attach the new one.
-            onRunLaunched(runId, card)
+            onRunLaunched(runId, card, outcome.threadId)
           } else {
             // Legacy path: no runtime callback — attach stream directly and store handle.
             const statusEl = card.querySelector('[data-role="run-status"]')
