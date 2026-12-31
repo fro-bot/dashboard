@@ -1,4 +1,4 @@
-import {act, fireEvent, render, screen, waitFor} from '@testing-library/react'
+import {act, fireEvent, render, screen, waitFor, within} from '@testing-library/react'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import App from '../App.tsx'
 import {PINNED_CONTRACT_VERSION} from '../../../public/operator-stream.js'
@@ -10,7 +10,9 @@ const repo = 'owner/project'
 const route = `/#/sessions/${repo}`
 const thread = {name: 'Release <b>check</b>', threadId: '12', archived: true, lastActivityAt: '2026-01-01T00:00:00Z'}
 const message = {author: 'sam', text: '**test**', bot: false, messageId: '1', sentAt: thread.lastActivityAt, attachments: []}
-const run = {repo, runId: 'run-1', threadId: '12', status: 'running', createdAt: thread.lastActivityAt}
+const run = {repo, runId: 'run-1', threadId: '12', status: 'running', createdAt: thread.lastActivityAt} as const
+const queued = {...run, runId: 'run-2', status: 'queued', createdAt: '2026-01-01T00:01:00Z'} as const
+const actions: string[] = []
 const posts: unknown[] = []
 let streams: Map<string, ReadableStreamDefaultController<Uint8Array>>
 let connections: string[]
@@ -18,7 +20,7 @@ let launch: Response | Promise<Response>
 let historyStatus: number
 let running: boolean
 let messages: ThreadMessage[]
-const reply = {...message, bot: true, messageId: '2', text: 'Stored reply'}
+const reply = {...message, sentAt: '2026-01-01T00:02:00Z', bot: true, messageId: '2', text: 'Stored reply'}
 const attachmentNotice = '_(response too long — full output attached as a file)_'
 
 function frame(event: string, data: unknown) {
@@ -29,6 +31,7 @@ beforeEach(() => {
   setOutputRendererLoader()
   history.replaceState(null, '', route)
   posts.length = 0
+  actions.length = 0
   streams = new Map()
   connections = []
   launch = Response.json({runId: 'run-1', threadId: '12'}, {status: 202})
@@ -62,10 +65,15 @@ beforeEach(() => {
       return new Response(new ReadableStream({start(controller) {
         streams.set(url, controller)
         controller.enqueue(frame('ready', {contractVersion: PINNED_CONTRACT_VERSION}))
-        controller.enqueue(frame('status', {...status('running'), runId}))
+        controller.enqueue(frame('status', runId === queued.runId
+          ? {...status('queued'), runId, phase: 'PENDING', startedAt: queued.createdAt} : {...status('running'), runId}))
       }}), {headers: {'content-type': 'text/event-stream'}})
     }
     if (url.endsWith('/approvals')) return Response.json({approvals: []})
+    if (url.endsWith('/decision') || url.endsWith('/cancel')) {
+      actions.push(url)
+      return Response.json(url.endsWith('/decision') ? {state: 'claimed'} : {ok: true, runId: run.runId, phase: 'CANCELLED'})
+    }
     return Response.json({}, {status: 404})
   })
 })
@@ -108,90 +116,141 @@ async function listedTurn() {
   }
 }
 
-// Apply the list observation, then the event. A is the original turn, B a newer
-// listed one. With no attachment, A and B are both first sightings. An accepted
-// launch is authoritative even for an old ID (a delayed or idempotent reply).
-const events = ['list', 'refresh', 'launch A', 'launch C', 'return', 'sign out'] as const
-const observations = ['absent', 'active', 'terminal', 'newer'] as const
-const transitions = [
-  // initial      absent       active       terminal      newer
-  ['none',       'none',      'A',         'none',       'B'],
-  ['streaming',  'A',         'A',         'A',          'B'],
-  ['finished',   'finished',  'finished',  'finished',   'B'],
-  ['broken',     'broken',    'broken',    'broken',     'B'],
-] as const
-const cases = transitions.flatMap(([initial, ...results]) => observations.flatMap((list, i) =>
-  events.map(event => ({initial, list, event, observed: results[i]}))))
+const a = run.runId
+const b = queued.runId
+const streamFor = (id: string) => {
+  const stream = streams.get(`/operator/runs/${id}/stream`)
+  if (!stream) throw new Error('Missing turn stream')
+  return stream
+}
+const output = (runId: string, text: string, final = false) =>
+  streamFor(runId).enqueue(frame('output', {runId, text, final, seq: final ? 1 : 0}))
+const finish = (runId: string) => streamFor(runId).enqueue(frame('status', {...status('succeeded'), runId,
+  startedAt: runId === a ? run.createdAt : queued.createdAt}))
+const approveRequest = (runId: string) => streamFor(runId).enqueue(frame('approval', {runId,
+  requestID: 'tool', permission: 'read', filepath: 'notes', settled: false}))
 
-describe('conversation attachment', () => {
-  it.each(cases)('$initial + $list + $event', async ({initial, list, event, observed}) => {
-    const props = {route: {repo, threadId: '12'}, drafts: new Map<string, string>(), signedOut: false, navigate: vi.fn()}
-    const a = {...run, status: 'running'} as const
-    const b = {...a, runId: 'run-2'}
-    const view = render(<Sessions {...props} runs={initial === 'none' ? [] : [a]} />)
-    await screen.findByText('test', {selector: 'strong'})
-    const first = streams.get('/operator/runs/run-1/stream')
-    if (initial !== 'none') {
-      if (!first) throw new Error('Missing initial stream')
-      await act(async () => {
-        first.enqueue(frame('output', {runId: a.runId, text: 'Answer A', final: initial === 'finished', seq: 0}))
-        if (initial === 'broken') first.close()
-        if (initial === 'finished') first.enqueue(frame('status', status('succeeded')))
-      })
-      expect(screen.getByText('Answer A')).toBeVisible()
-    }
-
-    const runs = {absent: [], active: [a], terminal: [{...a, status: 'succeeded' as const}], newer: [b, a]}[list]
-    const show = () => view.rerender(<Sessions {...props} runs={runs} />)
-    await act(async () => show())
-    const before = connections.length
-    const listed = observed === 'B' ? b.runId : a.runId
-    const active = observed === 'A' || observed === 'B'
-    if (active) {
-      const live = streams.get(`/operator/runs/${listed}/stream`)
-      if (!live) throw new Error('Listed run did not open')
-      if (observed === 'B' || initial === 'none') {
-        await act(async () => live.enqueue(frame('output', {runId: listed, text: `Answer ${observed}`, final: false, seq: 0})))
-      }
-    }
-
-    const launchId = event === 'launch A' ? a.runId : event === 'launch C' ? 'run-3' : undefined
-    if (launchId) {
-      launch = Response.json({runId: launchId, threadId: '12'})
-      write()
-      fireEvent.click(screen.getByRole('button', {name: 'Send'}))
-      await waitFor(() => expect(screen.getByRole('textbox', {name: 'Message'})).toHaveValue(''))
-      // A list still reporting the previous turn must not roll back the launch.
-      await act(async () => view.rerender(<Sessions {...props} runs={[...runs]} />))
-    } else if (event === 'return') {
-      view.rerender(<Sessions {...props} route={{repo}} runs={runs} />)
-      await act(async () => show())
-      await screen.findByText('test', {selector: 'strong'})
-    } else if (event === 'refresh') {
-      await act(async () => { fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'})) })
-    } else if (event === 'sign out') {
-      view.rerender(<Sessions {...props} runs={runs} signedOut />)
-      expect(screen.getByRole('button', {name: 'Send'})).toBeDisabled()
-    }
-
-    const retry = observed === 'broken' && (event === 'refresh' || event === 'return')
-    const reconnect = retry || (active && event === 'return')
-    expect(connections.slice(before)).toEqual(launchId ? [launchId] : reconnect ? [listed] : [])
-    if (observed !== 'none' && (!launchId || launchId === listed)) {
-      expect(screen.getByText(observed === 'B' ? 'Answer B' : 'Answer A')).toBeVisible()
-    }
-    const serving = event !== 'sign out' && (active || retry || launchId !== undefined)
-    if (serving) {
-      const id = launchId ?? listed
-      const stream = streams.get(`/operator/runs/${id}/stream`)
-      if (!stream) throw new Error('Missing active stream')
-      await act(async () => stream.enqueue(frame('approval', {runId: id, requestID: 'tool', permission: 'read',
-        filepath: 'notes', settled: false})))
-      expect(screen.getByRole('button', {name: 'Once'})).toBeEnabled()
-    } else {
-      expect(screen.queryByRole('button', {name: 'Cancel run'})).toBeNull()
-    }
+async function conversation(initial: readonly (typeof run | typeof queued)[]) {
+  const props = {route: {repo, threadId: '12'}, drafts: new Map<string, string>(), signedOut: false, navigate: vi.fn()}
+  const view = render(<Sessions {...props} runs={initial} />)
+  await screen.findByText('test', {selector: 'strong'})
+  return (runs = initial, mode = 'list') => act(async () => {
+    view.rerender(<Sessions {...props} route={mode === 'leave' ? {repo} : props.route} runs={runs} signedOut={mode === 'sign out'} />)
   })
+}
+
+async function sendTo(id: string) {
+  launch = Response.json({runId: id, threadId: '12'})
+  write()
+  fireEvent.click(screen.getByRole('button', {name: 'Send'}))
+  await waitFor(() => expect(screen.getByRole('textbox', {name: 'Message'})).toHaveValue(''))
+}
+
+describe('concurrent turns', () => {
+  it('keeps radio answers independent even with identical request IDs', async () => {
+    await conversation([queued, run])
+    for (const runId of [a, b]) {
+      await act(async () => streamFor(runId).enqueue(frame('question', {runId, requestID: 'question', settled: false,
+        questions: [{header: 'Direction', text: 'Continue?', multiple: false, custom: false,
+          options: [{label: 'Yes', description: 'Continue'}, {label: 'No', description: 'Stop'}]}]})))
+    }
+    const choices = screen.getAllByRole('radio', {name: /Yes/})
+    expect(choices).toHaveLength(2)
+    for (const choice of choices) fireEvent.click(choice)
+    for (const choice of choices) expect(choice).toBeChecked()
+  })
+
+  it('keeps A actionable while B waits, even after joining B again', async () => {
+    await conversation([run])
+    await act(async () => { output(a, 'A progress'); approveRequest(a) })
+    await sendTo(b)
+    await sendTo(b)
+    expect(connections).toEqual([a, b])
+    expect(screen.getByText(/Waiting to start/)).toBeVisible()
+    const turn = within(screen.getByText('A progress').closest('article')!)
+    fireEvent.click(turn.getByRole('button', {name: 'Once'}))
+    await waitFor(() => expect(actions).toContain('/operator/runs/run-1/approvals/tool/decision'))
+    fireEvent.click(turn.getByRole('button', {name: 'Cancel run'}))
+    fireEvent.click(turn.getByRole('button', {name: 'Confirm cancel'}))
+    await waitFor(() => expect(actions).toContain('/operator/runs/run-1/cancel'))
+  })
+
+  it.each(['launch', 'Discord'])('holds A when B starts via %s until A appears in history', async source => {
+    const show = await conversation([run])
+    await act(async () => { output(a, 'First answer', true); finish(a) })
+    const live = screen.getByText('First answer')
+    if (source === 'launch') await sendTo(b)
+    else await show([queued, run])
+    expect(live).toBeVisible()
+    messages.push({...message, messageId: '3', text: 'Second prompt'}, {...reply, text: 'First answer'})
+    fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
+    await waitFor(() => expect(live).not.toBeInTheDocument())
+    expect(screen.getAllByText('First answer')).toHaveLength(1)
+    expect(screen.getByText(/Waiting to start/)).toBeVisible()
+  })
+
+  it('orders a late launch for A before B without disturbing B', async () => {
+    const show = await conversation([])
+    let answer!: (response: Response) => void
+    launch = new Promise(resolve => { answer = resolve })
+    write()
+    fireEvent.click(screen.getByRole('button', {name: 'Send'}))
+    await waitFor(() => expect(posts).toHaveLength(1))
+    await show([queued])
+    await act(async () => output(b, 'Second'))
+    const second = screen.getByText('Second')
+    await act(async () => answer(Response.json({runId: a, threadId: '12'})))
+    await act(async () => output(a, 'First'))
+    expect(second).toBeVisible()
+    expect(screen.getAllByText(/^(First|Second)$/).map(node => node.textContent)).toEqual(['First', 'Second'])
+    expect(connections).toEqual([b, a])
+  })
+
+  it('consumes each newer Done. once, even across refreshes', async () => {
+    await conversation([queued, run])
+    messages.push({...reply, messageId: 'old', sentAt: run.createdAt, text: 'Done.'}, {...reply, text: 'Done.'})
+    await act(async () => { output(a, 'Done.', true); finish(a) })
+    expect(screen.getAllByText('Done.')).toHaveLength(2)
+    await act(async () => { output(b, 'Done.', true); finish(b) })
+    expect(screen.getAllByText('Done.')).toHaveLength(3)
+    messages.push({...reply, messageId: 'next', text: 'Done.'})
+    await act(async () => { fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'})) })
+    expect(screen.getAllByText('Done.')).toHaveLength(3)
+    expect(screen.queryByText('Full output')).toBeNull()
+  })
+
+  it('clears partial text on an explicitly empty final', async () => {
+    await conversation([run])
+    await act(async () => output(a, 'Speculative'))
+    expect(screen.getByText('Speculative')).toBeVisible()
+    await act(async () => output(a, '', true))
+    expect(screen.queryByText('Speculative')).toBeNull()
+    await act(async () => finish(a))
+    expect(screen.queryByText('Speculative')).toBeNull()
+  })
+
+  it.each([a, b].flatMap(id => ['list', 'refresh', 'rejoin', 'return', 'sign out'].map(event => ({id, event}))))(
+    'recovers $id independently on $event', async ({id, event}) => {
+      const show = await conversation([queued, run])
+      const other = id === a ? b : a
+      await act(async () => { output(a, 'A progress'); output(b, 'B progress'); streamFor(id).close() })
+      const before = connections.length
+      if (event === 'refresh') await act(async () => { fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'})) })
+      if (event === 'rejoin') await sendTo(id)
+      if (event === 'return') { await show([], 'leave'); await show() }
+      if (event === 'list') await show([queued, run])
+      if (event === 'sign out') await show([], 'sign out')
+      expect(screen.getByText('A progress')).toBeVisible()
+      expect(screen.getByText('B progress')).toBeVisible()
+      const opened = event === 'return' ? [a, b] : ['refresh', 'rejoin'].includes(event) ? [id] : []
+      expect(connections.slice(before).sort()).toEqual(opened)
+      if (event === 'sign out') expect(screen.queryByRole('button', {name: 'Cancel run'})).toBeNull()
+      else {
+        await act(async () => { approveRequest(other); if (opened.includes(id)) approveRequest(id) })
+        expect(screen.getAllByRole('button', {name: 'Once'})).toHaveLength(opened.includes(id) ? 2 : 1)
+      }
+    },
+  )
 })
 
 describe('Sessions', () => {
@@ -260,7 +319,7 @@ describe('Sessions', () => {
     expect(await screen.findByText(/joined/i)).toBeVisible()
     expect(posts[0]).toMatchObject({repo, threadId: '12', prompt: 'Ship it'})
     const stream = streams.get(url)
-    expect(stream).not.toBe(original)
+    expect(stream).toBe(original)
     stream?.enqueue(frame('output', {runId: 'run-1', text: 'Live reply', final: false, seq: 0}))
     await screen.findByText('Live reply')
     stream?.enqueue(frame('output', {runId: 'run-1', text: 'Stored   reply', final: true, seq: 1}))
@@ -307,11 +366,11 @@ describe('Sessions', () => {
     stream?.enqueue(frame('output', {runId: run.runId, text: 'Last output', final: true, seq: 0}))
     await screen.findByText('Last output')
     stream?.enqueue(frame('status', status('succeeded')))
-    await screen.findByText(/waiting for Discord/i)
+    await screen.findByText('Turn finished')
     expect(screen.getByText('Last output')).toBeVisible()
     messages.push({...reply, text: 'Last output'})
     fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
-    await screen.findByText('Turn finished')
+    await waitFor(() => expect(screen.queryByText('Full output')).toBeNull())
     expect(screen.getAllByText('Last output')).toHaveLength(1)
   })
 
@@ -321,7 +380,7 @@ describe('Sessions', () => {
     const stream = streams.get('/operator/runs/run-1/stream')
     stream?.enqueue(frame('output', {runId: run.runId, text: 'Answer to this prompt', final: true, seq: 0}))
     const live = await screen.findByText('Answer to this prompt')
-    messages = [{...reply, messageId: '0', text: 'Answer to this prompt'}, message, {...reply, text: 'Approval settled'}]
+    messages = [{...reply, messageId: '0', sentAt: run.createdAt, text: 'Answer to this prompt'}, message, {...reply, text: 'Approval settled'}]
     stream?.enqueue(frame('status', status('succeeded')))
     await screen.findByText('Approval settled')
     expect(live).toBeVisible()
@@ -421,26 +480,20 @@ describe('Sessions', () => {
     expect(live).toBeVisible()
   })
 
-  it.each([attachmentNotice, ''])('keeps the full answer beside a file without repeating %j', async text => {
-    running = true
-    await open()
-    const stream = streams.get('/operator/runs/run-1/stream')
-    stream?.enqueue(frame('output', {runId: run.runId, text: `Long **answer**\n\n${'x'.repeat(2000)}`, final: true, seq: 0}))
-    await screen.findByText('answer', {selector: 'strong'})
-    messages.push({...reply, text, attachments: ['response.md']})
-    stream?.enqueue(frame('status', status('succeeded')))
-    const file = await screen.findByText('response.md')
-    expect(file.closest('article')).toHaveTextContent('Long answer')
-    expect(screen.queryByText(/response too long/)).toBeNull()
-    fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
-    await waitFor(() => expect(screen.getByRole('button', {name: 'Refresh messages'})).toBeEnabled())
-    expect(screen.getAllByText('response.md')).toHaveLength(1)
-    expect(screen.getByText('answer', {selector: 'strong'})).toBeVisible()
-    launch = Response.json({runId: 'run-2', threadId: '12'})
-    write()
-    fireEvent.click(screen.getByRole('button', {name: 'Send'}))
-    await waitFor(() => expect(screen.queryByText('answer', {selector: 'strong'})).toBeNull())
-    expect(screen.getByText('response.md')).toBeVisible()
+  it('leaves two file notices in history above both full outputs', async () => {
+    await conversation([run])
+    for (const id of [a, b]) {
+      if (id === b) await sendTo(id)
+      messages.push({...reply, messageId: id, text: attachmentNotice, attachments: ['response.md']})
+      await act(async () => { output(id, `Long **${id}**\n\n${'x'.repeat(2000)}`, true); finish(id) })
+    }
+    const articles = screen.getAllByRole('article')
+    expect(articles).toHaveLength(5)
+    for (const item of articles.slice(1, 3)) expect(item).toHaveTextContent('response too long — full output attached as a file')
+    expect(screen.getAllByText('response.md')).toHaveLength(2)
+    expect(screen.getAllByText('Full output')).toHaveLength(2)
+    expect(articles[3]).toHaveTextContent('Long run-1')
+    expect(articles[4]).toHaveTextContent('Long run-2')
   })
 
   it('retains the last paint across Runs without reopening a finished run still listed as active', async () => {
@@ -449,7 +502,7 @@ describe('Sessions', () => {
     const stream = streams.get('/operator/runs/run-1/stream')
     stream?.enqueue(frame('output', {runId: run.runId, text: 'Last **answer**', final: true, seq: 0}))
     stream?.enqueue(frame('status', status('succeeded')))
-    await screen.findByText(/waiting for Discord/i)
+    await screen.findByText('Turn finished')
     fireEvent.click(screen.getByRole('button', {name: 'Runs'}))
     await act(async () => history.back())
     expect(await screen.findByText('answer', {selector: 'strong'})).toBeVisible()

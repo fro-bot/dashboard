@@ -8,7 +8,7 @@ import {Conversation, ReadError, stamp} from './Conversation.tsx'
 
 /** App keeps the same tab-local state when visiting Runs. Standalone views own theirs. */
 export function useSessionAttachments() {
-  return useState<ReadonlyMap<string, Attachment>>(() => new Map())
+  return useState<ReadonlyMap<string, readonly Attachment[]>>(() => new Map())
 }
 
 interface SessionsProps {
@@ -23,16 +23,15 @@ interface SessionsProps {
 }
 
 export interface Workspace extends SessionsProps {
-  readonly attachments: ReadonlyMap<string, Attachment>
+  readonly attachments: ReadonlyMap<string, readonly Attachment[]>
   readonly dispatch: (key: string, event: AttachmentEvent) => void
   readonly modules: Awaited<ReturnType<typeof sessionModules>>
   readonly offline: boolean
   readonly signOut: () => void
 }
 
-function activeTurn(runs: readonly SessionRun[], repo: string, threadId: string) {
-  const latest = runs.find(run => run.repo === repo && run.threadId === threadId)
-  return latest && !['succeeded', 'failed', 'cancelled'].includes(latest.status) ? latest.runId : undefined
+function activeTurns(runs: readonly SessionRun[], repo: string, threadId: string) {
+  return runs.filter(r => r.repo === repo && r.threadId === threadId && !['succeeded', 'failed', 'cancelled'].includes(r.status))
 }
 
 export function Sessions(props: SessionsProps) {
@@ -50,7 +49,7 @@ export function Sessions(props: SessionsProps) {
     setAttachments(old => {
       const current = old.get(key)
       const next = transition(current, event)
-      if (!next || (next === current && event.type !== 'enter')) return old
+      if (!next.length || (event.type !== 'enter' && next.length === current?.length && next.every((t, i) => t === current[i]))) return old
       const updated = new Map(old)
       updated.delete(key)
       updated.set(key, next)
@@ -122,11 +121,10 @@ function Repository(props: Workspace) {
   const listRef = useRef<HTMLDivElement>(null)
   const previous = useRef<string | undefined>(undefined)
   const selected = threadId && threadId !== 'new' ? `${repo}/${threadId}` : undefined
-  const listed = threadId ? activeTurn(runs, repo, threadId) : undefined
   const live = (id: string) => {
     const current = attachments.get(`${repo}/${id}`)
-    const turn = transition(current, {type: 'list', listed: activeTurn(runs, repo, id)})
-    return !signedOut && turn?.state === 'streaming'
+    return !signedOut && (current?.some(t => t.state === 'streaming') ||
+      activeTurns(runs, repo, id).some(r => !current?.some(t => t.id === r.runId)))
   }
 
   async function load(before?: string) {
@@ -156,8 +154,8 @@ function Repository(props: Workspace) {
   }, [repo, endpointBase])
 
   useLayoutEffect(() => {
-    if (selected && !signedOut) {
-      dispatch(selected, {type: previous.current === threadId ? 'list' : 'enter', listed})
+    if (selected && threadId && !signedOut) {
+      dispatch(selected, {type: previous.current === threadId ? 'list' : 'enter', runs: activeTurns(runs, repo, threadId)})
     }
     const listNode = listRef.current
     if (previous.current && !threadId && listNode) {
@@ -165,7 +163,7 @@ function Repository(props: Workspace) {
       ;(target ?? listNode).focus()
     }
     previous.current = threadId
-  }, [threadId, selected, listed, signedOut, dispatch])
+  }, [repo, threadId, selected, runs, signedOut, dispatch])
 
   const title = list?.threads.find(t => t.threadId === threadId)?.name
   return <div className="session-panes" data-open={threadId !== undefined}>
@@ -192,9 +190,8 @@ function Repository(props: Workspace) {
       {list?.truncated && <p>Some older sessions are missing. Check Discord for the full archive.</p>}
     </div>
     {threadId ? <Conversation key={threadId} {...props} threadId={threadId} title={title}
-      attachment={selected ? attachments.get(selected) : undefined}
       onLaunch={(id, runId) => {
-        dispatch(`${repo}/${id}`, {type: 'launch', id: runId, listed: activeTurn(runs, repo, id)})
+        dispatch(`${repo}/${id}`, {type: 'launch', id: runId})
         if (id !== threadId) navigate(repo, id, true)
         void load()
       }} /> : <p className="session-hint">Open a session or start a new one.</p>}
