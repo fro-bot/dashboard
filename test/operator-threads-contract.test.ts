@@ -71,6 +71,9 @@ describe('fixture threads, read by the page client', () => {
     expect(long?.all.length).toBeGreaterThan(100)
     expect(new Set(long?.all.map(message => message.messageId)).size).toBe(long?.all.length)
     const messages = conversations.flatMap(conversation => conversation.all)
+    expect(messages.find(message => message.attachments.includes('response.md'))).toMatchObject({
+      bot: true, text: '_(response too long — full output attached as a file)_',
+    })
     expect(messages.some(message => message.bot && message.text.includes('```') && /^- /m.test(message.text))).toBe(true)
     expect(messages.some(message => !message.bot)).toBe(true)
   })

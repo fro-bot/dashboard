@@ -83,7 +83,7 @@ function seedThreads(): FixtureThread[] {
     thread('1100000000000000003', 'Release checklist', [
       message(2000, 'What is left before the release?'),
       message(2001, BOT_REPLY, {bot: true}),
-      message(2002, '', {bot: true, attachments: ['full-answer.md']}),
+      message(2002, '_(response too long — full output attached as a file)_', {bot: true, attachments: ['response.md']}),
     ]),
     thread(FIXTURE_RUNNING_THREAD_ID, 'Bump the Node version', [
       message(3000, 'Bump Node and tell me what breaks.'),
