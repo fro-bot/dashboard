@@ -18,6 +18,7 @@ let historyStatus: number
 let running: boolean
 let messages: ThreadMessage[]
 const reply = {...message, bot: true, messageId: '2', text: 'Stored reply'}
+const attachmentNotice = '_(response too long — full output attached as a file)_'
 
 function frame(event: string, data: unknown) {
   return new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
@@ -88,6 +89,19 @@ async function open() {
 
 function write() {
   fireEvent.change(screen.getByRole('textbox', {name: 'Message'}), {target: {value: 'Ship it'}})
+}
+
+async function listedTurn() {
+  const props = {route: {repo, threadId: thread.threadId}, drafts: new Map<string, string>(), signedOut: false, navigate: vi.fn()}
+  const view = render(<Sessions {...props} runs={[{...run, status: 'running'}]} />)
+  await screen.findByText('Running')
+  await screen.findByText('test', {selector: 'strong'})
+  const stream = streams.get('/operator/runs/run-1/stream')
+  if (!stream) throw new Error('Missing live stream')
+  return {
+    stream,
+    completeList: () => view.rerender(<Sessions {...props} runs={[{...run, status: 'succeeded'}]} />),
+  }
 }
 
 describe('Sessions', () => {
@@ -226,25 +240,83 @@ describe('Sessions', () => {
     expect(screen.getAllByText('Answer to this prompt')).toHaveLength(2)
   })
 
-  it('keeps the full answer beside a file name, including after a refresh', async () => {
+  it('keeps the stream when the list finishes first, then refreshes history on the last frame', async () => {
+    const {stream, completeList} = await listedTurn()
+    stream.enqueue(frame('output', {runId: run.runId, text: 'In progress', final: false, seq: 0}))
+    const progress = await screen.findByText('In progress')
+    completeList()
+    expect(progress).toBeVisible()
+    stream.enqueue(frame('output', {runId: run.runId, text: 'Final answer', final: true, seq: 1}))
+    const final = await screen.findByText('Final answer')
+    messages.push({...reply, text: 'Delivery pending'})
+    stream.enqueue(frame('status', status('succeeded')))
+    await screen.findByText('Delivery pending')
+    expect(final).toBeVisible()
+  })
+
+  it('refreshes history and drops Live if the stream closes before a terminal frame', async () => {
+    const {stream} = await listedTurn()
+    messages.push(reply)
+    stream.close()
+    expect(await screen.findByText('Stored reply')).toBeVisible()
+    expect(screen.queryByText('Running')).toBeNull()
+    expect(screen.queryByRole('link', {name: /Live/})).toBeNull()
+    expect(screen.getByText(/live updates stopped/i)).toBeVisible()
+  })
+
+  it('keeps partial text without presenting it as a complete file answer on disconnect', async () => {
+    const {stream} = await listedTurn()
+    stream.enqueue(frame('output', {runId: run.runId, text: 'Partial output', final: false, seq: 0}))
+    await screen.findByText('Partial output')
+    messages.push({...reply, text: attachmentNotice, attachments: ['response.md']})
+    stream.close()
+    await screen.findByText('response.md')
+    expect(screen.getByText('Partial output')).toBeVisible()
+    expect(screen.queryByText(/full output shown here/i)).toBeNull()
+    expect(screen.getByText(/live updates stopped/i)).toBeVisible()
+  })
+
+  it.each(['before', 'after'])('recovers when no-snapshot arrives %s the terminal summary without a final frame', async order => {
+    const {stream, completeList} = await listedTurn()
+    if (order === 'after') completeList()
+    messages.push(reply)
+    await act(async () => stream.enqueue(frame('reset', {runId: run.runId, reason: 'no-snapshot'})))
+    if (order === 'before') completeList()
+    expect(await screen.findByText('Stored reply')).toBeVisible()
+    expect(screen.queryByText('Running')).toBeNull()
+  })
+
+  it('does not replace a full answer with a bot message sharing its first 120 characters', async () => {
+    const {stream} = await listedTurn()
+    const prefix = 'x'.repeat(120)
+    stream.enqueue(frame('output', {runId: run.runId, text: `${prefix} actual answer`, final: true, seq: 0}))
+    const live = await screen.findByText(/actual answer/)
+    messages.push({...reply, text: `${prefix} different answer`})
+    stream.enqueue(frame('status', status('succeeded')))
+    await screen.findByText(/different answer/)
+    expect(live).toBeVisible()
+  })
+
+  it('keeps the full answer beside a file name without a second attachment notice', async () => {
     running = true
     await open()
     const stream = streams.get('/operator/runs/run-1/stream')
-    stream?.enqueue(frame('output', {runId: run.runId, text: 'Long **answer**', final: true, seq: 0}))
+    stream?.enqueue(frame('output', {runId: run.runId, text: `Long **answer**\n\n${'x'.repeat(2000)}`, final: true, seq: 0}))
     await screen.findByText('answer', {selector: 'strong'})
-    messages.push({...reply, text: '', attachments: ['full.md']})
+    messages.push({...reply, text: attachmentNotice, attachments: ['response.md']})
     stream?.enqueue(frame('status', status('succeeded')))
-    const file = await screen.findByText('full.md')
+    const file = await screen.findByText('response.md')
     expect(file.closest('article')).toHaveTextContent('Long answer')
+    expect(screen.queryByText(/response too long/)).toBeNull()
     fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
     await waitFor(() => expect(screen.getByRole('button', {name: 'Refresh messages'})).toBeEnabled())
-    expect(screen.getAllByText('full.md')).toHaveLength(1)
+    expect(screen.getAllByText('response.md')).toHaveLength(1)
     expect(screen.getByText('answer', {selector: 'strong'})).toBeVisible()
     launch = Response.json({runId: 'run-2', threadId: '12'})
     write()
     fireEvent.click(screen.getByRole('button', {name: 'Send'}))
     await waitFor(() => expect(screen.queryByText('answer', {selector: 'strong'})).toBeNull())
-    expect(screen.getByText('full.md')).toBeVisible()
+    expect(screen.getByText('response.md')).toBeVisible()
   })
 
   it('resumes a repeat from the run listing when a new launch omitted the thread', async () => {

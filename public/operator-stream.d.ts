@@ -859,6 +859,8 @@ export interface StreamHandle {
   close: () => void
   /** Whether the stream still serves its card. Read-only; see StreamConnectionStatus. */
   getConnectionStatus: () => StreamConnectionStatus
+  /** A refreshed terminal summary can settle a no-snapshot reset, never a healthy stream. */
+  updateSummaryStatus: (status: RunSummaryStatus) => void
   /**
    * Submit a decision for one open request. Sends nothing (returns the current status) while the request
    * is in flight, being checked or claimed elsewhere, or once the run's questions are known unanswerable.
@@ -915,6 +917,8 @@ export interface ApprovalClient {
 export interface InitOptions {
   readonly renderOnly?: boolean
   readonly onTerminal?: (status: string, reason: string | undefined, output: string) => void
+  /** No terminal frame and no further reconnects. Not called for a caller's close(). */
+  readonly onInactive?: (output: string) => void
   readonly runId: string
   readonly statusEl: Element | null
   readonly noticeEl: Element | null

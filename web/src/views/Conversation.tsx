@@ -1,4 +1,5 @@
 import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react'
+import type {StreamHandle} from '../../../public/operator-stream.js'
 import {discoverCardStreamTargets} from '../operator/runtime.ts'
 import {RUN_ID_PATTERN} from '../operator/run-id.ts'
 import {readThreadMessages, type ThreadMessage, type ThreadMessagesResult} from '../operator/threads.ts'
@@ -32,11 +33,11 @@ interface ConversationProps extends Workspace {
   readonly threadId: string
   readonly runId?: string
   readonly onLaunch: (id: string, runId: string) => void
-  readonly onStored: (runId: string) => void
+  readonly onEnded: (runId: string) => void
 }
 
 type Page = Extract<ThreadMessagesResult, {kind: 'ok'}>
-type End = {readonly id: string; readonly label: string; readonly beginning: string}
+type End = {readonly id: string; readonly label: string; readonly output: string; readonly interrupted?: true}
 
 // Discord supplies no run ID on a message. Compare only after the most recent
 // human prompt; if it is outside this page, keep the live text rather than guess.
@@ -47,8 +48,8 @@ function replies(messages: readonly ThreadMessage[]) {
   return []
 }
 
-function beginning(text: string) {
-  return text.normalize().trim().replace(/\s+/gu, ' ').slice(0, 120)
+function normalized(text: string) {
+  return text.normalize().trim().replace(/\s+/gu, ' ')
 }
 
 function Files({names}: {readonly names: readonly string[]}) {
@@ -77,12 +78,15 @@ function Message({message, modules}: Pick<Workspace, 'modules'> & {readonly mess
   </article>
 }
 
-function LiveTurn({runId, modules, endpointBase, fixtureSessionId, finish, file}: Pick<Workspace, 'modules' | 'endpointBase' | 'fixtureSessionId'> & {
+function LiveTurn({runId, modules, endpointBase, fixtureSessionId, finish, file, runs, interrupted}:
+  Pick<Workspace, 'modules' | 'endpointBase' | 'fixtureSessionId' | 'runs'> & {
   readonly runId: string
+  readonly interrupted?: boolean
   readonly file?: ThreadMessage
   readonly finish: (end: End) => void
 }) {
   const root = useRef<HTMLElement>(null)
+  const stream = useRef<StreamHandle | null>(null)
   useEffect(() => {
     const node = root.current
     if (!node || !RUN_ID_PATTERN.test(runId)) return
@@ -91,11 +95,22 @@ function LiveTurn({runId, modules, endpointBase, fixtureSessionId, finish, file}
       ...discoverCardStreamTargets(runId, node),
       statusEl: node.querySelector('[data-role="run-status"]'),
       noticeEl: node.querySelector('[data-role="stream-status"]'),
-      onTerminal: (status, reason, output) => finish({id: runId, beginning: beginning(output), label: status === 'failed'
+      onInactive: output => finish({id: runId, output: normalized(output), interrupted: true,
+        label: 'Live updates stopped. Check Runs for the outcome.'}),
+      onTerminal: (status, reason, output) => finish({id: runId, output: normalized(output), label: status === 'failed'
         ? `Turn failed${reason ? `: ${reason}` : ''}` : status === 'cancelled' ? 'Turn cancelled' : 'Turn finished'}),
     })
-    return () => handle.close()
+    stream.current = handle
+    return () => {
+      stream.current = null
+      handle.close()
+    }
   }, [runId, modules, endpointBase, fixtureSessionId, finish])
+
+  useEffect(() => {
+    const summary = runs.find(run => run.runId === runId)
+    if (summary) stream.current?.updateSummaryStatus(summary.status)
+  }, [runs, runId])
 
   return <article ref={root} className="session-message" data-who="bot">
     <header><strong>Fro Bot</strong><span data-role="run-status" role="status">Waiting for output…</span></header>
@@ -105,9 +120,11 @@ function LiveTurn({runId, modules, endpointBase, fixtureSessionId, finish, file}
     <div data-role="run-output" hidden />
     {file && <Files names={file.attachments} />}
     <div data-role="run-output-coalesced" hidden />
-    <div data-role="run-approvals" hidden />
-    <div data-role="run-questions" hidden />
-    <div data-role="run-cancel" hidden />
+    <div hidden={interrupted}>
+      <div data-role="run-approvals" hidden />
+      <div data-role="run-questions" hidden />
+      <div data-role="run-cancel" hidden />
+    </div>
   </article>
 }
 
@@ -133,7 +150,7 @@ function merge(old: Page | undefined, page: Page, older: boolean): Page {
 }
 
 export function Conversation(props: ConversationProps) {
-  const {route: {repo}, threadId, runId, modules, endpointBase, fixtureSessionId, drafts, offline, signedOut} = props
+  const {route: {repo}, threadId, runId, modules, endpointBase, fixtureSessionId, drafts, offline, signedOut, onEnded} = props
   const fresh = threadId === 'new'
   const key = `${repo}/${threadId}`
   const [page, setPage] = useState<Page>()
@@ -152,14 +169,24 @@ export function Conversation(props: ConversationProps) {
   const scroll = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
   const prepend = useRef(0)
-  const current = runId ?? end?.id
+  // A list refresh may stop advertising the run before its last frames arrive.
+  // Pin it only inside this keyed conversation; a newer turn takes precedence.
+  const [attached, setAttached] = useState(runId)
+  useLayoutEffect(() => {
+    if (runId) setAttached(runId)
+  }, [runId])
+  const current = runId ?? attached ?? end?.id
   const ending = end?.id === current ? end : undefined
-  const file = ending && page && !signedOut ? replies(page.messages).find(m => !m.text && m.attachments.length) : undefined
+  const file = ending?.output && page && !signedOut
+    ? replies(page.messages).find(m => m.attachments.length > 0 && normalized(m.text) !== ending.output)
+    : undefined
   const finish = useCallback((result: End) => {
+    onEnded(result.id)
+    setAttached(undefined)
     setOlder(undefined)
     setEnd(result)
     setRefresh(n => n + 1)
-  }, [])
+  }, [onEnded])
   const tooLong = modules.launch.isPromptTooLong(draft)
   const disabled = signedOut || offline || sending || closed || tooLong || !draft.trim() || (!fresh && !page)
 
@@ -209,9 +236,12 @@ export function Conversation(props: ConversationProps) {
       const next = merge(page, result, Boolean(before))
       setPage(next)
       if (ending && !before) {
-        props.onStored(ending.id)
         const candidates = replies(next.messages)
-        if (ending.beginning && !candidates.some(m => beginning(m.text).startsWith(ending.beginning))) {
+        if (ending.output && !candidates.some(m => normalized(m.text) === ending.output)) {
+          if (ending.interrupted) {
+            setNote(ending.label)
+            return
+          }
           setWaiting(ending)
           setNote(candidates.some(m => m.attachments.length) ? `${ending.label}. Full output shown here.`
             : `${ending.label}. Waiting for Discord. Refresh to check again.`)
@@ -298,7 +328,8 @@ export function Conversation(props: ConversationProps) {
           onClick={() => reload(page.nextCursor)}>Older messages</button></div>}
         {page && !page.nextCursor && !page.messages.length && <p>No messages to show.</p>}
         {page?.messages.map(message => message !== file && <Message key={message.messageId} modules={modules} message={message} />)}
-        {current && !signedOut && <LiveTurn key={current} {...props} runId={current} finish={finish} file={file} />}
+        {current && !signedOut && <LiveTurn key={current} {...props} runId={current} finish={finish}
+          file={file} interrupted={ending?.interrupted} />}
       </div>
     </div>
     <form onSubmit={event => { event.preventDefault(); void send() }}>

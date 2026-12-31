@@ -4885,6 +4885,7 @@ export function initOperatorStream(opts) {
 
   function dispatch(event) {
     const prevConnection = state.connection
+    const wasActive = opts.onInactive && getConnectionStatus() === 'active'
     const wasTerminal = state.runs[runId]?.terminal === true
     state = nextStreamState(state, event)
     const startedAt = normalizeIsoTimestamp(state.runs[runId]?.startedAt)
@@ -4896,6 +4897,8 @@ export function initOperatorStream(opts) {
     const entry = state.runs[runId]
     if (!aborted && !wasTerminal && entry?.terminal === true) {
       opts.onTerminal?.(entry.status, entry.reasonLabel, entry.outputText ?? '')
+    } else if (wasActive && !aborted && getConnectionStatus() === 'inactive') {
+      opts.onInactive(entry?.outputText ?? '')
     }
     // Trigger reconcile when the stream first goes live (or re-goes live after reconnect).
     // This is the one-shot GET on (re)connect.
@@ -5418,6 +5421,7 @@ export function initOperatorStream(opts) {
         if (!contentType.startsWith('text/event-stream')) {
           clearFirstFrameTimer()
           dispatch({type: 'network-error'})
+          scheduleReconnect()
           return
         }
         if (!response.body) {
@@ -5562,6 +5566,16 @@ export function initOperatorStream(opts) {
   // Return a handle to allow external abort (e.g. page unload)
   return {
     getConnectionStatus,
+    updateSummaryStatus(status) {
+      if (!TERMINAL_STATUSES.has(status) || getConnectionStatus() !== 'active') return
+      // The list can win the race with the final output. Only a missing snapshot
+      // makes the summary authoritative; replay that reset if it arrived first.
+      state = {...state, summaryStatus: status}
+      if (state.snapshotMissing?.[runId] === true) {
+        dispatch({type: 'reset', data: {runId, reason: 'no-snapshot'}})
+        abortController?.abort()
+      }
+    },
     decideQuestion,
     checkQuestions,
     getQuestions,

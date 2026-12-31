@@ -1,4 +1,4 @@
-import {useEffect, useLayoutEffect, useRef, useState} from 'react'
+import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {sessionModules, type SessionRun} from '../operator/runtime.ts'
 import {sessionUrl, type SessionRoute} from '../operator/session-location.ts'
 import {listThreads, type ThreadListResult, type ThreadFailure} from '../operator/threads.ts'
@@ -99,10 +99,14 @@ function Repository(props: Workspace) {
   const listRef = useRef<HTMLDivElement>(null)
   const previous = useRef(threadId)
   const [turns, setTurns] = useState<Record<string, string>>({})
-  const [stored, setStored] = useState<ReadonlySet<string>>(new Set())
+  const [ended, setEnded] = useState<ReadonlySet<string>>(new Set())
+  const onEnded = useCallback((id: string) => {
+    setEnded(old => new Set([...old, id]))
+    setTurns(old => Object.fromEntries(Object.entries(old).filter(([, value]) => value !== id)))
+  }, [])
   const live = (id: string) => {
     const turn = turns[id] ?? activeTurn(runs, repo, id)
-    return turn && !stored.has(turn) ? turn : undefined
+    return turn && !ended.has(turn) ? turn : undefined
   }
 
   async function load(before?: string) {
@@ -165,10 +169,7 @@ function Repository(props: Workspace) {
       {list?.truncated && <p>Some older sessions are missing. Check Discord for the full archive.</p>}
     </div>
     {threadId ? <Conversation key={threadId} {...props} threadId={threadId} title={title}
-      runId={live(threadId)} onStored={id => {
-        setStored(old => new Set([...old, id]))
-        setTurns(old => Object.fromEntries(Object.entries(old).filter(([, value]) => value !== id)))
-      }}
+      runId={live(threadId)} onEnded={onEnded}
       onLaunch={(id, runId) => {
         setTurns(old => ({...old, [id]: runId}))
         if (id !== threadId) navigate(repo, id, true)
