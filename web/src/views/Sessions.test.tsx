@@ -116,6 +116,8 @@ async function listedTurn() {
   }
 }
 
+const heading = {selector: 'article *'}
+const notice = {selector: 'form *'}
 const a = run.runId
 const b = queued.runId
 const streamFor = (id: string) => {
@@ -216,7 +218,7 @@ describe('concurrent turns', () => {
     messages.push({...reply, messageId: 'next', text: 'Done.'})
     await act(async () => { fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'})) })
     expect(screen.getAllByText('Done.')).toHaveLength(3)
-    expect(screen.queryByText('Full output')).toBeNull()
+    expect(screen.queryByText('Turn finished', heading)).toBeNull()
   })
 
   it('clears partial text on an explicitly empty final', async () => {
@@ -325,7 +327,7 @@ describe('Sessions', () => {
     stream?.enqueue(frame('output', {runId: 'run-1', text: 'Stored   reply', final: true, seq: 1}))
     messages.push(reply)
     stream?.enqueue(frame('status', status('succeeded')))
-    await screen.findByText('Turn finished')
+    await screen.findByText('Turn finished', notice)
     expect(screen.getByText('Stored reply')).toBeVisible()
     expect(screen.getAllByText('Stored reply')).toHaveLength(1)
     expect(screen.queryByText('Live reply')).toBeNull()
@@ -366,11 +368,11 @@ describe('Sessions', () => {
     stream?.enqueue(frame('output', {runId: run.runId, text: 'Last output', final: true, seq: 0}))
     await screen.findByText('Last output')
     stream?.enqueue(frame('status', status('succeeded')))
-    await screen.findByText('Turn finished')
+    await screen.findByText('Turn finished', notice)
     expect(screen.getByText('Last output')).toBeVisible()
     messages.push({...reply, text: 'Last output'})
     fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
-    await waitFor(() => expect(screen.queryByText('Full output')).toBeNull())
+    await waitFor(() => expect(screen.queryByText('Turn finished', heading)).toBeNull())
     expect(screen.getAllByText('Last output')).toHaveLength(1)
   })
 
@@ -424,6 +426,20 @@ describe('Sessions', () => {
     expect(screen.getByText('Partial output')).toBeVisible()
     expect(screen.queryByText(/full output shown here/i)).toBeNull()
     expect(screen.getByText(/live updates stopped/i)).toBeVisible()
+  })
+
+  it('does not call partial text the full output when only the run list says it succeeded', async () => {
+    const {stream, completeList} = await listedTurn()
+    stream.enqueue(frame('output', {runId: run.runId, text: 'Partial output', final: false, seq: 0}))
+    await screen.findByText('Partial output')
+    stream.close()
+    await screen.findByText(/live updates stopped/i)
+    fireEvent.click(screen.getByRole('button', {name: 'Refresh messages'}))
+    await waitFor(() => expect(connections).toEqual([run.runId, run.runId]))
+    await act(async () => streamFor(run.runId).enqueue(frame('reset', {runId: run.runId, reason: 'no-snapshot'})))
+    completeList()
+    await screen.findByText('Turn finished', notice)
+    expect(screen.getByText('Partial output').closest('article')).not.toHaveTextContent(/full output/i)
   })
 
   it('rejoins a disconnected waiting run and lets the operator approve the new request', async () => {
@@ -491,7 +507,7 @@ describe('Sessions', () => {
     expect(articles).toHaveLength(5)
     for (const item of articles.slice(1, 3)) expect(item).toHaveTextContent('response too long — full output attached as a file')
     expect(screen.getAllByText('response.md')).toHaveLength(2)
-    expect(screen.getAllByText('Full output')).toHaveLength(2)
+    expect(screen.getAllByText('Turn finished', heading)).toHaveLength(2)
     expect(articles[3]).toHaveTextContent('Long run-1')
     expect(articles[4]).toHaveTextContent('Long run-2')
   })
@@ -502,7 +518,7 @@ describe('Sessions', () => {
     const stream = streams.get('/operator/runs/run-1/stream')
     stream?.enqueue(frame('output', {runId: run.runId, text: 'Last **answer**', final: true, seq: 0}))
     stream?.enqueue(frame('status', status('succeeded')))
-    await screen.findByText('Turn finished')
+    await screen.findByText('Turn finished', notice)
     fireEvent.click(screen.getByRole('button', {name: 'Runs'}))
     await act(async () => history.back())
     expect(await screen.findByText('answer', {selector: 'strong'})).toBeVisible()

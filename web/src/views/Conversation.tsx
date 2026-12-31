@@ -84,8 +84,8 @@ function LiveTurn({attachment, modules, endpointBase, fixtureSessionId, dispatch
       }
       return
     }
-    function stop(type: 'broken' | 'finished', label: string, heading = label) {
-      dispatch(conversation, {type, id: runId, label: heading})
+    function stop(type: 'broken' | 'finished', label: string) {
+      dispatch(conversation, {type, id: runId, label})
       settled(label)
     }
     const handle = modules.stream.initOperatorStream({
@@ -96,8 +96,7 @@ function LiveTurn({attachment, modules, endpointBase, fixtureSessionId, dispatch
       onStarted: time => dispatch(conversation, {type: 'started', id: runId, start: Date.parse(time)}),
       onInactive: () => stop('broken', 'Live updates stopped. Refresh to reconnect.'),
       onTerminal: (status, reason) => stop('finished', status === 'failed'
-        ? `Turn failed${reason ? `: ${reason}` : ''}` : status === 'cancelled' ? 'Turn cancelled' : 'Turn finished',
-        status === 'succeeded' ? 'Full output' : undefined),
+        ? `Turn failed${reason ? `: ${reason}` : ''}` : status === 'cancelled' ? 'Turn cancelled' : 'Turn finished'),
     })
     stream.current = handle
     return () => {
