@@ -14,6 +14,8 @@
  * providerFailureReason: kept only when it is a known wire value, the status is 'failed' and
  * failureKind is 'session-error'. Anything else normalizes to absent.
  *
+ * threadId: the Discord thread the run is a turn in. Kept only when it is a Discord id (1 to 20 digits).
+ *
  * prompt: kept only when it is a string, not empty after trim(), and at most
  * OPERATOR_LAUNCH_PROMPT_MAX_LENGTH UTF-16 units. It is stored exactly as received: no trimming, truncating
  * or sanitizing. Anything else normalizes to absent. The prompt is untrusted text for the consumer to render inertly.
@@ -44,6 +46,8 @@ export type RunSummaryStatus =
 export interface RunSummary {
   readonly runId: string
   readonly repo: string
+  /** The Discord thread the run is a turn in. Absent on records that have none. */
+  readonly threadId?: string
   readonly status: RunSummaryStatus
   readonly createdAt: string
   readonly updatedAt?: string
@@ -66,6 +70,7 @@ export const RUN_INDEX_CAP = 100
 // ISO 8601 dates are at most ~35 chars.
 const MAX_ID_LENGTH = 512
 const MAX_DATE_LENGTH = 128
+const THREAD_ID_PATTERN = /^\d{1,20}$/
 
 /**
  * The summary statuses as a runtime list, so a compile-time check can hold it to
@@ -146,10 +151,14 @@ export function parseRunSummary(input: unknown): Result<RunSummary, Error> {
 
   const prompt = isKeptLaunchPrompt(rawOptional.prompt) ? rawOptional.prompt : undefined
 
+  const {threadId: rawThreadId} = rawOptional
+  const threadId = typeof rawThreadId === 'string' && THREAD_ID_PATTERN.test(rawThreadId) ? rawThreadId : undefined
+
   // Closed DTO — copy only declared fields; never spread input.
   const summary: RunSummary = {
     runId: input.runId,
     repo: input.repo,
+    ...(threadId === undefined ? {} : {threadId}),
     status: input.status,
     createdAt: input.createdAt,
     ...('updatedAt' in input ? {updatedAt: input.updatedAt} : {}),

@@ -251,10 +251,14 @@ export function parseRunSummaryItem(input) {
 
   const prompt = isKeptLaunchPrompt(candidate.prompt) ? candidate.prompt : undefined
 
+  const threadId =
+    typeof candidate.threadId === 'string' && /^\d{1,20}$/.test(candidate.threadId) ? candidate.threadId : undefined
+
   // Closed DTO — copy only declared fields; never spread input.
   const summary = {
     runId: candidate.runId,
     repo: candidate.repo,
+    ...(threadId === undefined ? {} : {threadId}),
     status: candidate.status,
     createdAt: candidate.createdAt,
     ...('updatedAt' in candidate ? {updatedAt: candidate.updatedAt} : {}),
@@ -314,6 +318,7 @@ export function buildRunSafeView(summary) {
   return {
     runId: summary.runId,
     repo: summary.repo,
+    ...(summary.threadId === undefined ? {} : {threadId: summary.threadId}),
     status: summary.status,
     statusLabel,
     createdAt: summary.createdAt,

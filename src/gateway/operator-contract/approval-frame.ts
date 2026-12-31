@@ -11,7 +11,9 @@
  * - settled:false (open) — the agent has hit a tool gate and is waiting for
  *   an operator decision. `permission` names the gate class; `command` and
  *   `filepath` are optional gated-action strings (at most one is present for
- *   shell/fs gates; neither is present for other gate classes).
+ *   shell/fs gates). `target` is what any other request names: its patterns
+ *   joined with ", " (a URL, or a tool's resource, which can be just `*`).
+ *   None of the three is redacted, so none is logged or stored.
  * - settled:true (settle) — the gate has been resolved (by any cause: operator
  *   decision, deadline, or terminal run status). The consumer must dismiss the
  *   corresponding open prompt and tombstone the `requestID` so that a late-
@@ -32,6 +34,7 @@ export interface OperatorApprovalFrameOpen {
   readonly permission: string
   readonly command?: string
   readonly filepath?: string
+  readonly target?: string
   readonly settled: false
 }
 

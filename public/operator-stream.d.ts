@@ -310,6 +310,7 @@ export interface ApprovalFrameDataOpen {
   readonly permission: string
   readonly command?: string
   readonly filepath?: string
+  readonly target?: string
   readonly settled: false
 }
 
@@ -531,6 +532,7 @@ export interface ApprovalReconcileEvent {
     readonly permission: string
     readonly command?: string
     readonly filepath?: string
+    readonly target?: string
   }[]
 }
 
@@ -903,7 +905,7 @@ export interface ApprovalClient {
     idempotencyKey: string,
   ) => Promise<{success: boolean; data?: {state: string}; error?: {kind: string; status?: number}}>
   readonly listRunApprovals: (runId: string) => Promise<
-    | {success: true; data: {approvals: readonly {requestID: string; permission: string; command?: string; filepath?: string}[]}}
+    | {success: true; data: {approvals: readonly {requestID: string; permission: string; command?: string; filepath?: string; target?: string}[]}}
     | {success: false; error: {kind: 'http'; status: number}}
     | {success: false; error: {kind: 'network'}}
     | {success: false; error: {kind: 'protocol'}}

@@ -42,6 +42,8 @@ export type ProviderFailureReason =
 export interface ParsedRunSummary {
   readonly runId: string
   readonly repo: string
+  /** The Discord thread the run is a turn in. */
+  readonly threadId?: string
   readonly status: RunSummaryStatus
   readonly createdAt: string
   readonly updatedAt?: string
@@ -59,6 +61,8 @@ export interface ParsedRunSummary {
 export interface RunSafeView {
   readonly runId: string
   readonly repo: string
+  /** The Discord thread the run is a turn in. */
+  readonly threadId?: string
   readonly status: RunSummaryStatus
   readonly statusLabel: string
   readonly createdAt: string
