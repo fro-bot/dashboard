@@ -18,6 +18,7 @@ import type {FixtureQuestionDecisionOutcome} from '../gateway/operator-fixture-s
 import {createHash} from 'node:crypto'
 import {Hono} from 'hono'
 import {OPERATOR_LAUNCH_PROMPT_MAX_LENGTH, OPERATOR_LAUNCH_PROMPT_TOO_LONG} from '../gateway/operator-contract/launch-prompt.ts'
+import {OPERATOR_THREAD_CLOSED} from '../gateway/operator-contract/threads.ts'
 import {FIXTURE_OPERATOR_PREFIX} from '../gateway/operator-fixture-routes.ts'
 import {
   FIXTURE_APPROVAL_SCENARIO_ROWS,
@@ -34,6 +35,14 @@ import {
   isNoApprovalScenario,
   serializeScenarioToSse,
 } from '../gateway/operator-fixture-sse.ts'
+import {
+  FIXTURE_RUNNING_RUN_ID,
+  FIXTURE_RUNNING_THREAD_ID,
+  listFixtureThreads,
+  postToFixtureThread,
+  readFixtureThread,
+  resetFixtureThreads,
+} from '../gateway/operator-fixture-threads.ts'
 import {
   FIXTURE_CSRF,
   FIXTURE_HARNESS_APPROVAL_REQUEST_ID,
@@ -65,8 +74,9 @@ const FIXTURE_BASE_RUN_SUMMARIES: readonly RunSummary[] = [
     createdAt: '2026-06-28T10:05:00Z',
   },
   {
-    runId: 'run-fixture-index-running-002',
+    runId: FIXTURE_RUNNING_RUN_ID,
     repo: 'fixture-org/fixture-repo-2',
+    threadId: FIXTURE_RUNNING_THREAD_ID,
     status: 'running',
     createdAt: '2026-06-28T10:04:00Z',
     updatedAt: '2026-06-28T10:04:30Z',
@@ -243,7 +253,7 @@ const RUN_ID_TO_SCENARIO: ReadonlyMap<string, string> = new Map([
 ])
 
 // In-memory state — scoped by (fixtureSessionId, idempotencyKey). Resets on restart.
-const idempotencyMap = new Map<string, string>() // `${sessionId}:${idemKey}` → runId
+const idempotencyMap = new Map<string, {runId: string; threadId: string}>() // `${sessionId}:${idemKey}` → answer
 const runScenarioMap = new Map<string, string>() // runId → scenarioName
 const runSessionMap = new Map<string, string>() // runId → owning fixtureSessionId (launched runs only)
 const validFixtureSessionIds = new Set<string>() // all session IDs minted by GET /session
@@ -571,6 +581,23 @@ export function buildFixtureHarnessRouter(): Hono {
     return res
   })
 
+  // GET /repos/:owner/:repo/threads and .../messages — the thread surface.
+  router.get('/repos/:owner/:repo/threads', c => {
+    const repo = `${c.req.param('owner')}/${c.req.param('repo')}`
+    const known = FIXTURE_REPOS.some(item => `${item.owner}/${item.repo}` === repo)
+    logger.debug('fixture-harness: GET /repos/:owner/:repo/threads', {status: known ? 200 : 404})
+    c.header('cache-control', 'no-store')
+    return known ? c.json(listFixtureThreads(repo)) : c.json({error: 'not-found'}, 404)
+  })
+
+  router.get('/repos/:owner/:repo/threads/:threadId/messages', c => {
+    const repo = `${c.req.param('owner')}/${c.req.param('repo')}`
+    const page = readFixtureThread(repo, c.req.param('threadId'), c.req.query('before'))
+    logger.debug('fixture-harness: GET /repos/:owner/:repo/threads/:threadId/messages', {status: page === undefined ? 404 : 200})
+    c.header('cache-control', 'no-store')
+    return page === undefined ? c.json({error: 'not-found'}, 404) : c.json(page)
+  })
+
   router.get('/runs', c => {
     const requestSessionId = extractRequestSessionId(c)
 
@@ -662,7 +689,9 @@ export function buildFixtureHarnessRouter(): Hono {
       return res
     }
 
-    if (!isValidScenario(req.scenario)) {
+    // The thread page sends no scenario.
+    const scenario = req.scenario ?? FIXTURE_SCENARIO_NAMES.success
+    if (!isValidScenario(scenario)) {
       logger.debug('fixture-harness: POST /runs', {status: 400, errorClass: 'invalid-scenario'})
       const res = c.json({error: 'invalid-scenario'}, 400)
       setNoStore(res.headers)
@@ -685,24 +714,37 @@ export function buildFixtureHarnessRouter(): Hono {
     }
 
     const fixtureSessionId = req.fixtureSessionId
-    const scenario = req.scenario
     const scopedKey = `${fixtureSessionId}:${idempotencyKey}`
 
     const existing = idempotencyMap.get(scopedKey)
     if (existing !== undefined) {
       logger.debug('fixture-harness: POST /runs idempotent', {status: 200})
-      const res = c.json({runId: existing})
+      const res = c.json(existing)
       setNoStore(res.headers)
       return res
     }
 
-    const runId = generateFixtureRunId()
-    idempotencyMap.set(scopedKey, runId)
-    runScenarioMap.set(runId, scenario)
-    runSessionMap.set(runId, fixtureSessionId)
+    const requested = typeof req.threadId === 'string' ? req.threadId : undefined
+    const posted = postToFixtureThread(typeof req.repo === 'string' ? req.repo : '', requested, prompt)
+    if (posted.kind !== 'ok') {
+      logger.debug('fixture-harness: POST /runs', {status: posted.kind === 'closed' ? 409 : 404, errorClass: `thread-${posted.kind}`})
+      const res = posted.kind === 'closed'
+        ? c.json({error: 'conflict', reason: OPERATOR_THREAD_CLOSED}, 409)
+        : c.json({error: 'not-found'}, 404)
+      setNoStore(res.headers)
+      return res
+    }
+
+    // A thread whose turn is waiting is joined: the answer names that turn's run.
+    const joins = posted.threadId === FIXTURE_RUNNING_THREAD_ID
+    const runId = joins ? FIXTURE_RUNNING_RUN_ID : generateFixtureRunId()
+    const answer = {runId, threadId: posted.threadId}
+    idempotencyMap.set(scopedKey, answer)
+    if (!joins) runSessionMap.set(runId, fixtureSessionId)
+    if (!joins || !runScenarioMap.has(runId)) runScenarioMap.set(runId, scenario)
 
     logger.debug('fixture-harness: POST /runs', {status: 200})
-    const res = c.json({runId})
+    const res = c.json(answer)
     setNoStore(res.headers)
     return res
   })
@@ -1162,6 +1204,7 @@ export function resetFixtureHarnessForTesting(): void {
   cancelIdempotencyMap.clear()
   questionRunState.clear()
   approvalSettleHooks.clear()
+  resetFixtureThreads()
   sessionIdCounter = 0
   runIdCounter = 0
 }

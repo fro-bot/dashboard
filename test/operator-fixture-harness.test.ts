@@ -1177,7 +1177,7 @@ describe('fixture runs index — GET /runs', () => {
   })
 
   it('entries contain only allowed fields (no extra sensitive fields)', async () => {
-    const ALLOWED_FIELDS = new Set(['runId', 'repo', 'status', 'createdAt', 'updatedAt', 'failureKind', 'providerFailureReason', 'prompt'])
+    const ALLOWED_FIELDS = new Set(['runId', 'repo', 'status', 'createdAt', 'updatedAt', 'failureKind', 'providerFailureReason', 'prompt', 'threadId'])
     const app = await buildFixtureTestApp({fixtureHarnessEnabled: true, bindHost: '127.0.0.1'})
     const res = await app.request(`${FIXTURE_OPERATOR_PREFIX}/runs`)
     const {runs: body} = await res.json() as {runs: Record<string, unknown>[]}
