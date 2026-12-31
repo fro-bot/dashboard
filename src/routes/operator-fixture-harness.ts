@@ -69,6 +69,7 @@ const THREAD_APPROVALS = [
   {requestID: 'req-fixture-long', permission: 'webfetch', target: 'https://example.com/fixture'},
 ]
 
+const FIXTURE_WAITING_RUN_ID = 'run-fixture-index-waiting-queued'
 // Sorted newest-first; updatedAt absent on some entries to exercise the optional field.
 const FIXTURE_BASE_RUN_SUMMARIES: readonly RunSummary[] = [
   {
@@ -173,7 +174,8 @@ const FIXTURE_SCENARIO_ROWS: readonly FixtureScenarioRow[] = [
 
 const FIXTURE_SCENARIO_RUN_SUMMARIES: readonly RunSummary[] = FIXTURE_SCENARIO_ROWS.map((row, index) => ({
   runId: `run-fixture-index-${row.scenario.replaceAll('_', '-')}`,
-  repo: index % 2 === 0 ? 'fixture-org/fixture-repo' : 'fixture-org/fixture-repo-2',
+  repo: row.scenario !== 'waiting_queued' && index % 2 === 0 ? 'fixture-org/fixture-repo' : 'fixture-org/fixture-repo-2',
+  ...(row.scenario === 'waiting_queued' ? {threadId: FIXTURE_RUNNING_THREAD_ID} : {}),
   status: row.summaryStatus,
   ...fixtureRowTimes(index),
   ...(row.failureKind === undefined ? {} : {failureKind: row.failureKind}),
@@ -742,11 +744,11 @@ export function buildFixtureHarnessRouter(): Hono {
 
     // A thread whose turn is waiting is joined: the answer names that turn's run.
     const joins = posted.threadId === FIXTURE_RUNNING_THREAD_ID
-    const runId = joins ? FIXTURE_RUNNING_RUN_ID : generateFixtureRunId()
+    const runId = joins ? FIXTURE_WAITING_RUN_ID : generateFixtureRunId()
     const answer = {runId, threadId: posted.threadId}
     idempotencyMap.set(scopedKey, answer)
     if (!joins) runSessionMap.set(runId, fixtureSessionId)
-    runScenarioMap.set(runId, joins ? FIXTURE_SCENARIO_NAMES.question_single : scenario)
+    runScenarioMap.set(runId, joins ? FIXTURE_SCENARIO_NAMES.waiting_queued : scenario)
 
     logger.debug('fixture-harness: POST /runs', {status: 200})
     const res = c.json(answer)

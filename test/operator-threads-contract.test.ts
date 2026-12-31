@@ -78,7 +78,7 @@ describe('fixture threads, read by the page client', () => {
     expect(messages.some(message => !message.bot)).toBe(true)
   })
 
-  it('has a running turn that a launch into its thread joins', async () => {
+  it('has a running turn and a queued follow-up that a new launch joins', async () => {
     const {runs} = await (await fetch('/runs')).json() as {runs: unknown[]}
     const running = runs.map(parseRunSummary).flatMap(run =>
       run.success && run.data.threadId !== undefined && run.data.status === 'running' ? [run.data] : [],
@@ -88,7 +88,9 @@ describe('fixture threads, read by the page client', () => {
 
     const outcome = await launch('join', turn?.threadId)
 
-    expect(outcome).toEqual({kind: 'launched', runId: turn?.runId, threadId: turn?.threadId})
+    const waiting = runs.map(parseRunSummary).find(run => run.success && run.data.threadId === turn?.threadId && run.data.status === 'queued')
+    if (waiting?.success !== true) throw new Error('Missing waiting turn')
+    expect(outcome).toEqual({kind: 'launched', runId: waiting.data.runId, threadId: turn?.threadId})
   })
 
   it('keeps the thread id through the browser run index', async () => {
@@ -99,7 +101,7 @@ describe('fixture threads, read by the page client', () => {
   it('offers a named wildcard tool and an approval that can only be rejected', async () => {
     const {fixtureSessionId} = await (await fetch('/session')).json() as {fixtureSessionId: string}
     const list = await fetchRunIndex({fixtureSessionId, ...options})
-    const turn = list.kind === 'loaded' ? list.summaries.find(row => row.threadId !== undefined) : undefined
+    const turn = list.kind === 'loaded' ? list.summaries.find(row => row.threadId !== undefined && row.status === 'running') : undefined
     if (turn === undefined) throw new Error('Missing fixture turn')
     const path = `/runs/${turn.runId}/approvals`
     const headers = {'x-fixture-session-id': fixtureSessionId, 'content-type': 'application/json'}
