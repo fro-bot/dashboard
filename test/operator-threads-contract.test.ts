@@ -93,6 +93,24 @@ describe('fixture threads, read by the page client', () => {
     expect(result.kind === 'loaded' && result.summaries.some(run => run.threadId !== undefined)).toBe(true)
   })
 
+  it('offers a named wildcard tool and an approval that can only be rejected', async () => {
+    const {fixtureSessionId} = await (await fetch('/session')).json() as {fixtureSessionId: string}
+    const list = await fetchRunIndex({fixtureSessionId, ...options})
+    const turn = list.kind === 'loaded' ? list.summaries.find(row => row.threadId !== undefined) : undefined
+    if (turn === undefined) throw new Error('Missing fixture turn')
+    const path = `/runs/${turn.runId}/approvals`
+    const headers = {'x-fixture-session-id': fixtureSessionId, 'content-type': 'application/json'}
+    const {approvals} = await (await fetch(path, {headers})).json() as {approvals: {requestID: string}[]}
+    expect(approvals[0]).toMatchObject({permission: 'fixture_read_issue', target: '*'})
+    const decide = async (decision: string) => fetch(`${path}/${approvals[1]?.requestID}/decision`, {
+      method: 'POST', headers, body: JSON.stringify({decision}),
+    })
+    const denied = await decide('once')
+    expect(denied.status).toBe(409)
+    expect(await denied.json()).toEqual({error: 'reject only'})
+    expect((await decide('reject')).ok).toBe(true)
+  })
+
   it('opens a new thread, lists it first and holds the prompt', async () => {
     const outcome = await launch('a new session')
     if (outcome.kind !== 'launched' || outcome.threadId === undefined) throw new Error(outcome.kind)

@@ -65,8 +65,8 @@ const FIXTURE_REPOS = [
 
 const FIXTURE_APPROVAL = {requestID: FIXTURE_HARNESS_APPROVAL_REQUEST_ID, permission: 'tool_use', command: 'bash'}
 const THREAD_APPROVALS = [
-  {requestID: 'fixture-tool', permission: 'fixture_read_issue', target: '*'},
-  {requestID: 'fixture-long', permission: 'webfetch', target: 'https://example.com/fixture'},
+  {requestID: 'req-fixture-tool', permission: 'fixture_read_issue', target: '*'},
+  {requestID: 'req-fixture-long', permission: 'webfetch', target: 'https://example.com/fixture'},
 ]
 
 // Sorted newest-first; updatedAt absent on some entries to exercise the optional field.
@@ -849,7 +849,7 @@ export function buildFixtureHarnessRouter(): Hono {
       return res
     }
 
-    if (runId === FIXTURE_RUNNING_RUN_ID && c.req.param('reqId') === 'fixture-long') {
+    if (runId === FIXTURE_RUNNING_RUN_ID && c.req.param('reqId') === 'req-fixture-long') {
       const body = await c.req.json<{decision?: string}>().catch(() => null)
       if (body?.decision !== 'reject') {
         const refused = c.json({error: 'reject only'}, 409)
