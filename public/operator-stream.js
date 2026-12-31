@@ -3700,6 +3700,9 @@ function releaseReasonLine(reasonEl, {clearText}) {
   if (reasonEl.dataset) delete reasonEl.dataset.reasonOwner
 }
 
+// Radio groups share the document even across different stream containers.
+let nextQuestionRadioGroup = 0
+
 /**
  * Initialize the operator run stream for a given run ID.
  *
@@ -3823,7 +3826,6 @@ export function initOperatorStream(opts) {
   // Drafts remain in the page-scoped store and are never persisted outside memory.
   const renderedQuestionCards = new Map()
   const questionStatuses = new Map() // requestID → status
-  let nextQuestionRadioGroup = 0
   let questionAnnouncer = null
 
   function makeQuestionCard(request, initialStatus) {
@@ -4358,7 +4360,7 @@ export function initOperatorStream(opts) {
     const runEntry = state.runs[runId]
     // Keep a session's last paint through a reattach, without appending replay to it.
     const snapshot = opts.outputSnapshot
-    if (snapshot && runEntry?.outputText) snapshot.text = runEntry.outputText
+    if (snapshot && (runEntry?.outputText || runEntry?.outputFinal)) snapshot.text = runEntry.outputText ?? ''
     const unavailable = runEntry?.outputUnavailable === true && !snapshot?.text
     const text = unavailable ? '' : runEntry?.outputText || snapshot?.text || ''
     // A final frame and a terminal status settle the output: they are never throttled or deferred, and the
@@ -4892,7 +4894,10 @@ export function initOperatorStream(opts) {
     const wasTerminal = state.runs[runId]?.terminal === true
     state = nextStreamState(state, event)
     const startedAt = normalizeIsoTimestamp(state.runs[runId]?.startedAt)
-    if (startedAt !== undefined) latestStartedAt = startedAt
+    if (startedAt !== undefined && startedAt !== latestStartedAt) {
+      latestStartedAt = startedAt
+      if (!aborted) opts.onStarted?.(startedAt)
+    }
     syncQuestionStatuses()
     updateDOM()
     // The run's first terminal entry is the only moment worth recording: a terminal run never changes.

@@ -263,7 +263,7 @@ const _streamSpecifier = '/static/operator-stream.js' + '?manual=1'
 const _launchSpecifier = '/static/operator-launch.js' + '?manual=1'
 const _runIndexSpecifier = '/static/operator-run-index.js' + '?manual=1'
 
-export type SessionRun = Pick<RunIndexModule.RunSafeView, 'repo' | 'threadId' | 'status' | 'runId'>
+export type SessionRun = Pick<RunIndexModule.RunSafeView, 'repo' | 'threadId' | 'status' | 'runId' | 'createdAt'>
 
 export async function sessionModules() {
   const [launch, stream, index, render] = await Promise.all([
@@ -957,7 +957,7 @@ async function defaultRuntimeLoader(opts?: {
     if (disposed || authRequired) return
     const repo = card.querySelector('[data-role="run-repo"]')?.textContent
     if (repo && threadId) {
-      opts?.onRuns?.([{runId, repo, threadId, status: 'queued'}, ...recent])
+      opts?.onRuns?.([{runId, repo, threadId, status: 'queued', createdAt: ''}, ...recent])
     }
     const statusEl = card.querySelector('[data-role="run-status"]') ?? null
     const noticeEl = typeof document !== 'undefined'

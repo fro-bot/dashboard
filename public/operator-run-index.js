@@ -615,7 +615,7 @@ function reportListApplied(onListApplied, views) {
     // Only thread-bearing rows add context. A policy outage still reports
     // exactly the empty ID list, never any of the protected cards' data.
     const sessions = views.filter(view => view.threadId !== undefined)
-      .map(({repo, threadId, runId, status}) => ({repo, threadId, runId, status}))
+      .map(({repo, threadId, runId, status, createdAt}) => ({repo, threadId, runId, status, createdAt}))
     if (sessions.length === 0) onListApplied(ids)
     else onListApplied(ids, sessions)
   } catch {
