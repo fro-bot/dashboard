@@ -80,6 +80,20 @@ describe('launch into a thread', () => {
 describe('the held idempotency key', () => {
   const keys = (launches: Record<string, unknown>[]) => launches.map(body => body.idempotencyKey)
 
+  it('keeps an unanswered launch while sending in another conversation, then releases just that key', async () => {
+    const launches = stubGateway([{status: 502, body: {}}, accepted])
+    const client = buildLaunchClient()
+    const first = {...params, threadId: '801'}
+    await submitHeldLaunch(client, first)
+    await submitHeldLaunch(client, {...first, threadId: '802'})
+    await submitHeldLaunch(client, first)
+    await submitHeldLaunch(client, first)
+    const [original, other, retry, next] = keys(launches)
+    expect(other).not.toBe(original)
+    expect(retry).toBe(original)
+    expect(next).not.toBe(original)
+  })
+
   it.each([
     ['at capacity', {status: 503, body: {error: 'unavailable'}}],
     ['Discord away', {status: 503, body: {error: 'unavailable', reason: 'discord-unavailable'}}],
@@ -100,6 +114,24 @@ describe('the held idempotency key', () => {
     await submitHeldLaunch(client, {...params, threadId: '1001'})
     const [first, second] = keys(launches)
     expect(second).not.toBe(first)
+  })
+
+  it('separates exact prompts and repositories and evicts the least recently used key', async () => {
+    const launches = stubGateway([{status: 502, body: {}}])
+    const client = buildLaunchClient()
+    const base = {...params, threadId: '8020'}
+    const submit = async (prompt: string) => submitHeldLaunch(client, {...base, prompt})
+    await submit('go')
+    await submit(' go')
+    await submitHeldLaunch(client, {...base, repo: 'other/repo'})
+    for (let n = 0; n < 13; n++) await submit(`message ${n}`)
+    await submit('go')
+    await submit('extra')
+    await submit(' go')
+    const sent = keys(launches)
+    expect(new Set(sent.slice(0, 16)).size).toBe(16)
+    expect(sent[16]).toBe(sent[0])
+    expect(sent[18]).not.toBe(sent[1])
   })
 
   it('is released by a closed thread', async () => {

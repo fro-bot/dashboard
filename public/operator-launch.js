@@ -293,21 +293,34 @@ export async function submitLaunch(client, params, idempotencyKey) {
   return failureOutcome(error)
 }
 
-// The idempotency key of a submission that has no definitive answer yet, with the repo, thread and exact
-// prompt it was minted for; null when none is held. A re-click with the same three reuses the
-// key, so the gateway can dedupe a request it already accepted, for as long as the gateway's idempotency
-// window lasts. A timeout, a network failure and a 429 keep the key, because none of them says whether an
-// earlier attempt with this key was accepted. It lives outside any init generation, so it outlives a
-// teardown, a remount and a sign-out, and resetLaunchState() leaves it alone. It is released on any
-// definitive answer (compared by key, so a stale submit releases only its own) and on a form reset.
-let _heldLaunch = null
+// Runs has a single form: editing and resubmitting replaces its previous key, and resetting drops it.
+// Sessions can have several unresolved drafts. Neither store is cleared by a teardown or sign-out.
+let _formLaunch = null
+const MAX_SESSION_KEYS = 16
+const sessionKeys = new Map()
 
 // Outcomes that do not say whether this key's launch was accepted, or will be on the next try.
 const KEY_KEEPING_KINDS = new Set(['rate-limited', 'discord-unavailable', 'unavailable'])
 
+function keepKey(outcome, isStale) {
+  return KEY_KEEPING_KINDS.has(outcome.kind) ||
+    (outcome.kind === 'failure' && outcome.indeterminate === true) ||
+    (outcome.kind === 'launched' && isStale())
+}
+
+async function submitFormLaunch(client, params, isStale) {
+  const {repo, prompt} = params
+  const repeat = _formLaunch?.repo === repo && _formLaunch.prompt === prompt
+  const idempotencyKey = repeat ? _formLaunch.idempotencyKey : mintIdempotencyKey()
+  _formLaunch = {repo, prompt, idempotencyKey}
+  const outcome = await submitLaunch(client, params, idempotencyKey)
+  if (!keepKey(outcome, isStale) && _formLaunch?.idempotencyKey === idempotencyKey) _formLaunch = null
+  return outcome
+}
+
 /**
- * `submitLaunch` under the held idempotency key: the launch form and a thread's reply box both use it.
- * The same repo, thread and prompt reuse the key until the gateway gives a definitive answer.
+ * A session retry reuses its key until a definitive answer or eviction. Hash the exact tuple,
+ * not the trimmed workflow task, so the bounded map retains no prompt text.
  *
  * Follow the outcome's `runId`: a launch into a thread whose turn is still waiting joins that turn and
  * answers with a run that may already be on the page.
@@ -320,17 +333,13 @@ const KEY_KEEPING_KINDS = new Set(['rate-limited', 'discord-unavailable', 'unava
  */
 export async function submitHeldLaunch(client, params, isStale = () => false) {
   const {repo, prompt, threadId} = params
-  const held = _heldLaunch
-  const isRepeat = held !== null && held.repo === repo && held.prompt === prompt && held.threadId === threadId
-  const idempotencyKey = isRepeat ? held.idempotencyKey : mintIdempotencyKey()
-  _heldLaunch = {repo, prompt, threadId, idempotencyKey}
+  const id = await digestIdentity(JSON.stringify([repo, threadId, prompt]))
+  const idempotencyKey = sessionKeys.get(id) ?? mintIdempotencyKey()
+  sessionKeys.delete(id)
+  sessionKeys.set(id, idempotencyKey)
+  if (sessionKeys.size > MAX_SESSION_KEYS) sessionKeys.delete(sessionKeys.keys().next().value)
   const outcome = await submitLaunch(client, params, idempotencyKey)
-  const keepsKey =
-    KEY_KEEPING_KINDS.has(outcome.kind) ||
-    (outcome.kind === 'failure' && outcome.indeterminate === true) ||
-    (outcome.kind === 'launched' && isStale())
-  // Compared by key, so a stale submit cannot release a newer submit's key.
-  if (!keepsKey && _heldLaunch?.idempotencyKey === idempotencyKey) _heldLaunch = null
+  if (!keepKey(outcome, isStale) && sessionKeys.get(id) === idempotencyKey) sessionKeys.delete(id)
   return outcome
 }
 
@@ -638,8 +647,8 @@ let _launchingGeneration = null
 const WORKFLOW_KEY_WINDOW_MS = 10 * 60_000
 const _workflowKeys = new Map()
 
-async function workflowIdentity(repo, task) {
-  const bytes = new TextEncoder().encode(`${repo}\n${task.trim()}`)
+async function digestIdentity(identity) {
+  const bytes = new TextEncoder().encode(identity)
   const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes))
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')
 }
@@ -946,7 +955,7 @@ export async function initOperatorLaunch(opts) {
     launchForm.addEventListener('input', syncPromptState, {signal: listenerController.signal})
     // A form reset (after a launch, or by the operator) starts a new submission.
     launchForm.addEventListener('reset', () => {
-      _heldLaunch = null
+      _formLaunch = null
     }, {signal: listenerController.signal})
 
     launchForm.addEventListener('submit', async event => {
@@ -1004,7 +1013,7 @@ export async function initOperatorLaunch(opts) {
       let workflowId = null
       let priorUncertain = false
       if (workflow) {
-        workflowId = await workflowIdentity(repo, prompt).catch(() => null)
+        workflowId = await digestIdentity(`${repo}\n${prompt.trim()}`).catch(() => null)
         if (isInitStale(abortController, myGeneration)) return
         const held = workflowId === null ? undefined : _workflowKeys.get(workflowId)
         const blocked = workflowId === null
@@ -1048,7 +1057,7 @@ export async function initOperatorLaunch(opts) {
       try {
         outcome = workflow
           ? await submitWorkflow(client, repo, prompt, workflowEntry.idempotencyKey, () => !isInitStale(abortController, myGeneration))
-          : await submitHeldLaunch(client, {repo, prompt}, () => isInitStale(abortController, myGeneration))
+          : await submitFormLaunch(client, {repo, prompt}, () => isInitStale(abortController, myGeneration))
       } catch {
         // Unexpected throw (e.g. mintIdempotencyKey or submitLaunch itself throws) —
         // set generic failure copy so the form is never stuck.
@@ -1093,9 +1102,9 @@ export async function initOperatorLaunch(opts) {
           const accepted = outcome.kind === 'dispatched'
           if (accepted) {
             // This reset is not the operator's, so a held gateway key survives it.
-            const held = _heldLaunch
+            const held = _formLaunch
             launchForm.reset()
-            _heldLaunch = held
+            _formLaunch = held
           }
           launchForm.dispatchEvent(new CustomEvent('workflow-result', {
             detail: priorUncertain ? {repo, accepted, priorUncertain} : {repo, accepted},
