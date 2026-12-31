@@ -1,11 +1,18 @@
 import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {sessionModules, type SessionRun} from '../operator/runtime.ts'
+import {transition, type Attachment, type AttachmentEvent} from '../operator/session-attachment.ts'
 import {sessionUrl, type SessionRoute} from '../operator/session-location.ts'
 import {listThreads, type ThreadListResult, type ThreadFailure} from '../operator/threads.ts'
 import {isPlainClick} from '../wiki/location.ts'
 import {Conversation, ReadError, stamp} from './Conversation.tsx'
 
+/** App keeps the same tab-local state when visiting Runs. Standalone views own theirs. */
+export function useSessionAttachments() {
+  return useState<ReadonlyMap<string, Attachment>>(() => new Map())
+}
+
 interface SessionsProps {
+  readonly attachmentState?: ReturnType<typeof useSessionAttachments>
   readonly route: SessionRoute
   readonly navigate: (repo: string, threadId?: string, replace?: boolean) => void
   readonly drafts: Map<string, string>
@@ -16,14 +23,16 @@ interface SessionsProps {
 }
 
 export interface Workspace extends SessionsProps {
+  readonly attachments: ReadonlyMap<string, Attachment>
+  readonly dispatch: (key: string, event: AttachmentEvent) => void
   readonly modules: Awaited<ReturnType<typeof sessionModules>>
   readonly offline: boolean
   readonly signOut: () => void
 }
 
 function activeTurn(runs: readonly SessionRun[], repo: string, threadId: string) {
-  return runs.find(run => run.repo === repo && run.threadId === threadId &&
-    !['succeeded', 'failed', 'cancelled'].includes(run.status))?.runId
+  const latest = runs.find(run => run.repo === repo && run.threadId === threadId)
+  return latest && !['succeeded', 'failed', 'cancelled'].includes(latest.status) ? latest.runId : undefined
 }
 
 export function Sessions(props: SessionsProps) {
@@ -35,6 +44,20 @@ export function Sessions(props: SessionsProps) {
   const [attempt, setAttempt] = useState(0)
   const [expired, setExpired] = useState(false)
   const signedOut = expired || props.signedOut
+  const local = useSessionAttachments()
+  const [attachments, setAttachments] = props.attachmentState ?? local
+  const dispatch = useCallback((key: string, event: AttachmentEvent) => {
+    setAttachments(old => {
+      const current = old.get(key)
+      const next = transition(current, event)
+      if (!next || (next === current && event.type !== 'enter')) return old
+      const updated = new Map(old)
+      updated.delete(key)
+      updated.set(key, next)
+      if (updated.size > 16) updated.delete(updated.keys().next().value ?? '')
+      return updated
+    })
+  }, [setAttachments])
 
   useEffect(() => {
     const update = () => setOffline(!navigator.onLine)
@@ -83,7 +106,7 @@ export function Sessions(props: SessionsProps) {
       : repos.length === 0 ? <p role="status">No repositories available.</p>
       : repo === '' ? <p>Choose a repository to see its Discord threads.</p>
       : !repos.includes(repo) ? <ReadError kind="not-found" />
-      : <Repository key={repo} {...props} modules={modules} offline={offline} signedOut={signedOut}
+      : <Repository key={repo} {...props} modules={modules} offline={offline} signedOut={signedOut} attachments={attachments} dispatch={dispatch}
           signOut={() => setExpired(true)} />}
   </section>
 }
@@ -91,22 +114,19 @@ export function Sessions(props: SessionsProps) {
 type List = Extract<ThreadListResult, {kind: 'ok'}>
 
 function Repository(props: Workspace) {
-  const {route: {repo, threadId}, runs, navigate, endpointBase} = props
+  const {route: {repo, threadId}, runs, navigate, endpointBase, attachments, dispatch, signedOut} = props
   const [list, setList] = useState<List>()
   const [error, setError] = useState<ThreadFailure['kind']>()
   const [busy, setBusy] = useState(false)
   const request = useRef<AbortController | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
-  const previous = useRef(threadId)
-  const [turns, setTurns] = useState<Record<string, string>>({})
-  const [ended, setEnded] = useState<ReadonlySet<string>>(new Set())
-  const onEnded = useCallback((id: string) => {
-    setEnded(old => new Set([...old, id]))
-    setTurns(old => Object.fromEntries(Object.entries(old).filter(([, value]) => value !== id)))
-  }, [])
+  const previous = useRef<string | undefined>(undefined)
+  const selected = threadId && threadId !== 'new' ? `${repo}/${threadId}` : undefined
+  const listed = threadId ? activeTurn(runs, repo, threadId) : undefined
   const live = (id: string) => {
-    const turn = turns[id] ?? activeTurn(runs, repo, id)
-    return turn && !ended.has(turn) ? turn : undefined
+    const current = attachments.get(`${repo}/${id}`)
+    const turn = transition(current, {type: 'list', listed: activeTurn(runs, repo, id)})
+    return !signedOut && turn?.state === 'streaming'
   }
 
   async function load(before?: string) {
@@ -136,13 +156,16 @@ function Repository(props: Workspace) {
   }, [repo, endpointBase])
 
   useLayoutEffect(() => {
+    if (selected && !signedOut) {
+      dispatch(selected, {type: previous.current === threadId ? 'list' : 'enter', listed})
+    }
     const listNode = listRef.current
     if (previous.current && !threadId && listNode) {
       const target = listNode.querySelector<HTMLElement>(`[data-thread="${previous.current}"]`)
       ;(target ?? listNode).focus()
     }
     previous.current = threadId
-  }, [threadId])
+  }, [threadId, selected, listed, signedOut, dispatch])
 
   const title = list?.threads.find(t => t.threadId === threadId)?.name
   return <div className="session-panes" data-open={threadId !== undefined}>
@@ -169,9 +192,9 @@ function Repository(props: Workspace) {
       {list?.truncated && <p>Some older sessions are missing. Check Discord for the full archive.</p>}
     </div>
     {threadId ? <Conversation key={threadId} {...props} threadId={threadId} title={title}
-      runId={live(threadId)} onEnded={onEnded}
+      attachment={selected ? attachments.get(selected) : undefined}
       onLaunch={(id, runId) => {
-        setTurns(old => ({...old, [id]: runId}))
+        dispatch(`${repo}/${id}`, {type: 'launch', id: runId, listed: activeTurn(runs, repo, id)})
         if (id !== threadId) navigate(repo, id, true)
         void load()
       }} /> : <p className="session-hint">Open a session or start a new one.</p>}

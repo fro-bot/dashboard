@@ -2,7 +2,7 @@ import {useEffect, useState, useCallback} from 'react'
 import {flushSync} from 'react-dom'
 import {requestRunJump, type SessionRun} from './operator/runtime.ts'
 import {currentSession, seedSessionHistory, sessionUrl} from './operator/session-location.ts'
-import {Sessions} from './views/Sessions.tsx'
+import {Sessions, useSessionAttachments} from './views/Sessions.tsx'
 import {parseOpenRunMessage} from './push/open-run-message.ts'
 import {AppShell, type AppView} from './shell/AppShell.tsx'
 import {Operator} from './views/Operator.tsx'
@@ -41,6 +41,7 @@ export default function App() {
   const [session, setSession] = useState(currentSession)
   const [runs, setRuns] = useState<readonly SessionRun[]>([])
   const [drafts] = useState(() => new Map<string, string>())
+  const sessionAttachments = useSessionAttachments()
   const [currentView, setCurrentView] = useState<AppView>(() => session ? 'sessions' : currentWikiRoute().kind === 'other' ? 'operator' : 'wiki')
   const [unreadCount, setUnreadCount] = useState(0)
 
@@ -193,7 +194,7 @@ export default function App() {
       </div>
       
       {currentView === 'sessions' && session && (fixtureDetectionSettled ? (
-        <Sessions route={session} navigate={openSession} runs={runs} drafts={drafts}
+        <Sessions route={session} navigate={openSession} runs={runs} drafts={drafts} attachmentState={sessionAttachments}
           signedOut={operatorState === 'auth-required'} endpointBase={fixtureState?.fixtureEndpointBase}
           fixtureSessionId={fixtureState?.fixtureSessionId} />
       ) : <p role="status">Loading sessions…</p>)}
