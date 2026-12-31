@@ -915,6 +915,8 @@ export interface ApprovalClient {
 }
 
 export interface InitOptions {
+  /** Last visible answer for this run only. Never seeds the replay reducer. */
+  readonly outputSnapshot?: {text: string}
   readonly renderOnly?: boolean
   readonly onTerminal?: (status: string, reason: string | undefined, output: string) => void
   /** No terminal frame and no further reconnects. Not called for a caller's close(). */

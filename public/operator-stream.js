@@ -4356,8 +4356,11 @@ export function initOperatorStream(opts) {
   function paintOutput(force, holdExpired = false) {
     if (!outputEl || aborted) return
     const runEntry = state.runs[runId]
-    const unavailable = runEntry?.outputUnavailable === true
-    const text = !unavailable && typeof runEntry?.outputText === 'string' ? runEntry.outputText : ''
+    // Keep a session's last paint through a reattach, without appending replay to it.
+    const snapshot = opts.outputSnapshot
+    if (snapshot && runEntry?.outputText) snapshot.text = runEntry.outputText
+    const unavailable = runEntry?.outputUnavailable === true && !snapshot?.text
+    const text = unavailable ? '' : runEntry?.outputText || snapshot?.text || ''
     // A final frame and a terminal status settle the output: they are never throttled or deferred, and the
     // first of them after a render failure gets one retry.
     const settled = runEntry?.outputFinal === true || runEntry?.terminal === true
