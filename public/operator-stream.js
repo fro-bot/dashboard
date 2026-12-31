@@ -2884,7 +2884,7 @@ export function renderApprovalPrompt(prompt, runId, approvalClient, _onSettle) {
   // Determine if this is an edit-class prompt (filepath-based, contents not previewed)
   const isEditClass = permission === 'edit' || permission === 'external_directory'
 
-  // Safe permission label — never the raw token
+  // A wildcard target alone tells the operator nothing about an MCP tool.
   const permLabel = (() => {
     switch (permission) {
       case 'shell': return 'Shell command'
@@ -2893,7 +2893,7 @@ export function renderApprovalPrompt(prompt, runId, approvalClient, _onSettle) {
       case 'network': return 'Network access'
       case 'read': return 'File read'
       case 'write': return 'File write'
-      default: return 'Tool action'
+      default: return `Tool action: ${permission}`
     }
   })()
 

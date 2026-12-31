@@ -82,6 +82,7 @@ describe('approval target', () => {
       [],
     )
     expect(action.textContent).toBe(URL_TARGET)
+    expect(action.parentElement?.textContent).toContain('webfetch')
     expect(action.children).toHaveLength(0)
   })
 

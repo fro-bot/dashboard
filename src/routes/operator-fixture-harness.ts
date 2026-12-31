@@ -64,6 +64,10 @@ const FIXTURE_REPOS = [
 ]
 
 const FIXTURE_APPROVAL = {requestID: FIXTURE_HARNESS_APPROVAL_REQUEST_ID, permission: 'tool_use', command: 'bash'}
+const THREAD_APPROVALS = [
+  {requestID: 'fixture-tool', permission: 'fixture_read_issue', target: '*'},
+  {requestID: 'fixture-long', permission: 'webfetch', target: 'https://example.com/fixture'},
+]
 
 // Sorted newest-first; updatedAt absent on some entries to exercise the optional field.
 const FIXTURE_BASE_RUN_SUMMARIES: readonly RunSummary[] = [
@@ -246,6 +250,7 @@ function transitionPhaseFor(ageMs: number): FixtureTransitionPhase {
 // Run IDs bound to a specific stream scenario, distinct from the generic terminal_failure /
 // success default chosen by summary status. Extends the failed→scenario binding below.
 const RUN_ID_TO_SCENARIO: ReadonlyMap<string, string> = new Map([
+  [FIXTURE_RUNNING_RUN_ID, FIXTURE_SCENARIO_NAMES.question_single],
   ['run-fixture-index-failed-reason-006', FIXTURE_SCENARIO_NAMES.terminal_failure_known_reason],
   ['run-fixture-index-failed-unknown-reason-007', FIXTURE_SCENARIO_NAMES.terminal_failure_unknown_reason],
   [FIXTURE_TRANSITION_RUN_ID, FIXTURE_TRANSITION_FIRST_PHASE.scenario],
@@ -741,7 +746,7 @@ export function buildFixtureHarnessRouter(): Hono {
     const answer = {runId, threadId: posted.threadId}
     idempotencyMap.set(scopedKey, answer)
     if (!joins) runSessionMap.set(runId, fixtureSessionId)
-    if (!joins || !runScenarioMap.has(runId)) runScenarioMap.set(runId, scenario)
+    runScenarioMap.set(runId, joins ? FIXTURE_SCENARIO_NAMES.question_single : scenario)
 
     logger.debug('fixture-harness: POST /runs', {status: 200})
     const res = c.json(answer)
@@ -821,7 +826,7 @@ export function buildFixtureHarnessRouter(): Hono {
     }
 
     logger.debug('fixture-harness: GET /runs/:runId/approvals', {status: 200})
-    const res = c.json({approvals: isNoApprovalScenario(scenario) ? [] : [FIXTURE_APPROVAL]})
+    const res = c.json({approvals: runId === FIXTURE_RUNNING_RUN_ID ? THREAD_APPROVALS : isNoApprovalScenario(scenario) ? [] : [FIXTURE_APPROVAL]})
     setNoStore(res.headers)
     return res
   })
@@ -844,6 +849,14 @@ export function buildFixtureHarnessRouter(): Hono {
       return res
     }
 
+    if (runId === FIXTURE_RUNNING_RUN_ID && c.req.param('reqId') === 'fixture-long') {
+      const body = await c.req.json<{decision?: string}>().catch(() => null)
+      if (body?.decision !== 'reject') {
+        const refused = c.json({error: 'reject only'}, 409)
+        setNoStore(refused.headers)
+        return refused
+      }
+    }
     // A claimed approval lets a held-open stream that is waiting on it move on.
     approvalSettleHooks.get(runId)?.()
 
