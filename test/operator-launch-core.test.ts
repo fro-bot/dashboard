@@ -453,7 +453,7 @@ describe('optimistic pending card anatomy — operable before a fetch adopts it'
   it('snapshots the picker value before awaiting submitLaunch, so a mid-flight picker change cannot mislabel the card', async () => {
     const src = await readLaunchSource()
     const snapshotAt = src.indexOf('const pickerRepo')
-    const awaitAt = src.indexOf('await submitLaunch(')
+    const awaitAt = src.indexOf('await submitFormLaunch(')
     expect(snapshotAt).toBeGreaterThan(-1)
     expect(awaitAt).toBeGreaterThan(-1)
     expect(snapshotAt).toBeLessThan(awaitAt)

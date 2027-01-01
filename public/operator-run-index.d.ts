@@ -42,6 +42,8 @@ export type ProviderFailureReason =
 export interface ParsedRunSummary {
   readonly runId: string
   readonly repo: string
+  /** The Discord thread the run is a turn in. */
+  readonly threadId?: string
   readonly status: RunSummaryStatus
   readonly createdAt: string
   readonly updatedAt?: string
@@ -59,6 +61,8 @@ export interface ParsedRunSummary {
 export interface RunSafeView {
   readonly runId: string
   readonly repo: string
+  /** The Discord thread the run is a turn in. */
+  readonly threadId?: string
   readonly status: RunSummaryStatus
   readonly statusLabel: string
   readonly createdAt: string
@@ -205,5 +209,6 @@ export declare function initOperatorRunIndex(opts?: {
    * the list dropped can stay on the page while it is protected. Not called for a failed, stale or
    * auth-failed fetch. Lets the caller drop state it keeps for runs that left the list.
    */
-  onListApplied?: (runIds: readonly string[]) => void
+  onListApplied?: (runIds: readonly string[], sessions?: readonly Pick<RunSafeView, 'repo' | 'threadId' | 'runId' | 'status' | 'createdAt'>[]) => void
 }): Promise<RunIndexInitOutcome>
+export declare function collapseExpandedRun(): void

@@ -70,6 +70,21 @@ function promptRejectionOutcome(error) {
 }
 
 /**
+ * The outcome for a refusal that names its cause, or undefined for any other error. A 503 with no reason
+ * means at capacity or shutting down; a 503 without the gateway's body is a proxy's, and stays unnamed.
+ *
+ * @param {{kind: string, status?: number, reason?: string, code?: string}} error - A launchRun error.
+ * @returns {{kind: 'thread-closed'} | {kind: 'discord-unavailable'} | {kind: 'unavailable'} | undefined} The outcome.
+ */
+function namedRefusalOutcome(error) {
+  if (error.kind !== 'http') return undefined
+  if (error.status === 409 && error.reason === 'thread-closed') return {kind: 'thread-closed'}
+  if (error.status !== 503) return undefined
+  if (error.reason === 'discord-unavailable') return {kind: 'discord-unavailable'}
+  return error.code === 'unavailable' ? {kind: 'unavailable'} : undefined
+}
+
+/**
  * True when the untrimmed prompt is over the gateway's length limit.
  *
  * @param {string} prompt - The prompt exactly as typed.
@@ -212,7 +227,13 @@ async function submitWorkflow(client, repo, task, idempotencyKey, isCurrent) {
  * @returns {Promise<LaunchOutcome>} The launch outcome discriminated union.
  */
 export async function submitLaunch(client, params, idempotencyKey) {
-  const {repo, prompt} = params
+  const {repo, prompt, threadId} = params
+  const request = {repo, prompt, ...(threadId === undefined ? {} : {threadId})}
+  const launched = data => ({
+    kind: 'launched',
+    runId: data.runId,
+    ...(data.threadId === undefined ? {} : {threadId: data.threadId}),
+  })
 
   // Step 1: Get initial CSRF token
   const csrfResult = await client.refreshCsrf()
@@ -222,11 +243,9 @@ export async function submitLaunch(client, params, idempotencyKey) {
   const csrfToken = csrfResult.data.csrfToken
 
   // Step 2: Attempt launch
-  const launchResult = await client.launchRun({repo, prompt, csrfToken, idempotencyKey})
+  const launchResult = await client.launchRun({...request, csrfToken, idempotencyKey})
 
-  if (launchResult.success) {
-    return {kind: 'launched', runId: launchResult.data.runId}
-  }
+  if (launchResult.success) return launched(launchResult.data)
 
   const error = launchResult.error
 
@@ -239,6 +258,9 @@ export async function submitLaunch(client, params, idempotencyKey) {
   if (error.kind === 'http' && error.status === 429) {
     return {kind: 'rate-limited'}
   }
+
+  const refusal = namedRefusalOutcome(error)
+  if (refusal !== undefined) return refusal
 
   // 400 naming a prompt rejection → fixed copy; a fresh CSRF token cannot change the answer.
   const promptRejection = promptRejectionOutcome(error)
@@ -253,23 +275,72 @@ export async function submitLaunch(client, params, idempotencyKey) {
     const retryCsrfToken = retrycsrfResult.data.csrfToken
 
     const retryResult = await client.launchRun({
-      repo,
-      prompt,
+      ...request,
       csrfToken: retryCsrfToken,
       idempotencyKey, // SAME key — dedupes a lost-response retry
     })
 
-    if (retryResult.success) {
-      return {kind: 'launched', runId: retryResult.data.runId}
-    }
+    if (retryResult.success) return launched(retryResult.data)
 
     // A prompt rejection on the retry maps to the same fixed copy; any other second failure is the
     // generic failure, with no further retry.
-    return promptRejectionOutcome(retryResult.error) ?? failureOutcome(retryResult.error)
+    return namedRefusalOutcome(retryResult.error) ??
+      promptRejectionOutcome(retryResult.error) ??
+      failureOutcome(retryResult.error)
   }
 
   // Any other error (network, protocol, non-400/404/429 http) → failure
   return failureOutcome(error)
+}
+
+// Runs has a single form: editing and resubmitting replaces its previous key, and resetting drops it.
+// Sessions can have several unresolved drafts. Neither store is cleared by a teardown or sign-out.
+let _formLaunch = null
+const MAX_SESSION_KEYS = 16
+const sessionKeys = new Map()
+
+// Outcomes that do not say whether this key's launch was accepted, or will be on the next try.
+const KEY_KEEPING_KINDS = new Set(['rate-limited', 'discord-unavailable', 'unavailable'])
+
+function keepKey(outcome, isStale) {
+  return KEY_KEEPING_KINDS.has(outcome.kind) ||
+    (outcome.kind === 'failure' && outcome.indeterminate === true) ||
+    (outcome.kind === 'launched' && isStale())
+}
+
+async function submitFormLaunch(client, params, isStale) {
+  const {repo, prompt} = params
+  const repeat = _formLaunch?.repo === repo && _formLaunch.prompt === prompt
+  const idempotencyKey = repeat ? _formLaunch.idempotencyKey : mintIdempotencyKey()
+  _formLaunch = {repo, prompt, idempotencyKey}
+  const outcome = await submitLaunch(client, params, idempotencyKey)
+  if (!keepKey(outcome, isStale) && _formLaunch?.idempotencyKey === idempotencyKey) _formLaunch = null
+  return outcome
+}
+
+/**
+ * A session retry reuses its key until a definitive answer or eviction. Hash the exact tuple,
+ * not the trimmed workflow task, so the bounded map retains no prompt text.
+ *
+ * Follow the outcome's `runId`: a launch into a thread whose turn is still waiting joins that turn and
+ * answers with a run that may already be on the page.
+ *
+ * @param {object} client - A launch client.
+ * @param {{repo: string, prompt: string, threadId?: string}} params - The launch.
+ * @param {() => boolean} [isStale] - True when the caller's page has gone by the time the answer arrives. An
+ *   accepted launch then keeps the key, so a repeat finds the run that exists.
+ * @returns {Promise<object>} The launch outcome.
+ */
+export async function submitHeldLaunch(client, params, isStale = () => false) {
+  const {repo, prompt, threadId} = params
+  const id = await digestIdentity(JSON.stringify([repo, threadId, prompt]))
+  const idempotencyKey = sessionKeys.get(id) ?? mintIdempotencyKey()
+  sessionKeys.delete(id)
+  sessionKeys.set(id, idempotencyKey)
+  if (sessionKeys.size > MAX_SESSION_KEYS) sessionKeys.delete(sessionKeys.keys().next().value)
+  const outcome = await submitLaunch(client, params, idempotencyKey)
+  if (!keepKey(outcome, isStale) && sessionKeys.get(id) === idempotencyKey) sessionKeys.delete(id)
+  return outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -343,12 +414,15 @@ export function buildLaunchClient(opts) {
   const getScenario = opts?.getScenario
   const fixtureSessionId = opts?.fixtureSessionId
 
-  const browserFetch = (input, init) =>
-    globalThis.fetch(input, {
+  const browserFetch = async (input, init) => {
+    const response = await globalThis.fetch(input, {
       ...init,
       credentials: 'include',
       redirect: 'error',
     })
+    if (response.status === 401 || response.status === 403) opts?.onSignedOut?.()
+    return response
+  }
 
   // Run one request under a single deadline that covers the headers AND the body read. The timer
   // rejects first and then aborts the fetch, so a body that never settles (stalled, or ignoring the
@@ -467,6 +541,7 @@ export function buildLaunchClient(opts) {
         // Build the request body — include fixture fields only when provided.
         // getScenario() is called at submit time so scenario changes after init are reflected.
         const bodyObj = {repo: req.repo, prompt: req.prompt}
+        if (req.threadId !== undefined) bodyObj.threadId = req.threadId
         const currentScenario = typeof getScenario === 'function' ? getScenario() : undefined
         if (currentScenario !== undefined) bodyObj.scenario = currentScenario
         if (fixtureSessionId !== undefined) bodyObj.fixtureSessionId = fixtureSessionId
@@ -491,9 +566,11 @@ export function buildLaunchClient(opts) {
             if (typeof data.runId !== 'string' || data.runId === '') {
               return {success: false, error: {kind: 'protocol', message: 'invalid runId in launch response'}}
             }
-            return {success: true, data: {runId: data.runId}}
+            // Absent when the gateway repeats an earlier answer it no longer holds in full.
+            const threadId = typeof data.threadId === 'string' && /^\d{1,20}$/.test(data.threadId) ? data.threadId : undefined
+            return {success: true, data: {runId: data.runId, ...(threadId === undefined ? {} : {threadId})}}
           }
-          if (res.status === 400) {
+          if (res.status === 400 || res.status === 409 || res.status === 503) {
             return {success: false, error: await readRejection(res)}
           }
           return {success: false, error: {kind: 'http', status: res.status}}
@@ -506,15 +583,15 @@ export function buildLaunchClient(opts) {
 }
 
 /**
- * Read a 400 launch response into an http error. The body is parsed inside a try/catch and only two
+ * Read a refused launch response into an http error. The body is parsed inside a try/catch and only two
  * string fields are lifted from it, for submitLaunch to compare against fixed values. A missing,
- * non-JSON or differently shaped body yields a bare 400. The body is never rendered.
+ * non-JSON or differently shaped body yields the bare status. The body is never rendered.
  *
- * @param {Response} res - The 400 response.
- * @returns {Promise<{kind: 'http', status: 400, reason?: string, code?: string}>} The http error.
+ * @param {Response} res - The 400, 409 or 503 response.
+ * @returns {Promise<{kind: 'http', status: number, reason?: string, code?: string}>} The http error.
  */
 async function readRejection(res) {
-  const error = {kind: 'http', status: 400}
+  const error = {kind: 'http', status: res.status}
   try {
     const body = await res.json()
     if (body !== null && typeof body === 'object' && !Array.isArray(body)) {
@@ -522,7 +599,7 @@ async function readRejection(res) {
       if (typeof body.error === 'string') error.code = body.error
     }
   } catch {
-    // No usable body: a bare 400.
+    // No usable body: the bare status.
   }
   return error
 }
@@ -562,14 +639,6 @@ let _launching = false
 // torn-down mount's abandoned in-flight submit. A live submit within the SAME
 // mount still blocks a double-fire, because its generation still matches.
 let _launchingGeneration = null
-// The idempotency key of a submission that has no definitive answer yet, with the repo and the exact
-// prompt it was minted for; null when none is held. A re-click with the same repo and prompt reuses the
-// key, so the gateway can dedupe a request it already accepted, for as long as the gateway's idempotency
-// window lasts. A timeout, a network failure and a 429 keep the key, because none of them says whether an
-// earlier attempt with this key was accepted. It lives outside any init generation, so it outlives a
-// teardown, a remount and a sign-out, and resetLaunchState() leaves it alone. It is released on any
-// definitive answer (compared by key, so a stale submit releases only its own) and on a form reset.
-let _heldLaunch = null
 
 // Workflow requests by a SHA-256 of repo and trimmed task (the gateway's identity), so no prompt text is
 // kept. One request per identity runs at a time, across mounts. An unresolved attempt stays marked until an
@@ -578,8 +647,8 @@ let _heldLaunch = null
 const WORKFLOW_KEY_WINDOW_MS = 10 * 60_000
 const _workflowKeys = new Map()
 
-async function workflowIdentity(repo, task) {
-  const bytes = new TextEncoder().encode(`${repo}\n${task.trim()}`)
+async function digestIdentity(identity) {
+  const bytes = new TextEncoder().encode(identity)
   const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes))
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')
 }
@@ -886,7 +955,7 @@ export async function initOperatorLaunch(opts) {
     launchForm.addEventListener('input', syncPromptState, {signal: listenerController.signal})
     // A form reset (after a launch, or by the operator) starts a new submission.
     launchForm.addEventListener('reset', () => {
-      _heldLaunch = null
+      _formLaunch = null
     }, {signal: listenerController.signal})
 
     launchForm.addEventListener('submit', async event => {
@@ -944,7 +1013,7 @@ export async function initOperatorLaunch(opts) {
       let workflowId = null
       let priorUncertain = false
       if (workflow) {
-        workflowId = await workflowIdentity(repo, prompt).catch(() => null)
+        workflowId = await digestIdentity(`${repo}\n${prompt.trim()}`).catch(() => null)
         if (isInitStale(abortController, myGeneration)) return
         const held = workflowId === null ? undefined : _workflowKeys.get(workflowId)
         const blocked = workflowId === null
@@ -975,17 +1044,8 @@ export async function initOperatorLaunch(opts) {
       // Disable submit during the in-flight request
       syncPromptState()
 
-      // Reuse the held key when this is a repeat of the same repo and prompt; otherwise mint one.
       const workflowEntry = workflow ? takeWorkflowKey(workflowId) : null
       if (workflow) launchForm.dispatchEvent(new CustomEvent('workflow-start', {detail: {priorUncertain}}))
-      let idempotencyKey
-      if (workflowEntry) idempotencyKey = workflowEntry.idempotencyKey
-      else {
-        const held = _heldLaunch
-        const isRepeat = held !== null && held.repo === repo && held.prompt === prompt
-        idempotencyKey = isRepeat ? held.idempotencyKey : mintIdempotencyKey()
-        _heldLaunch = {repo, prompt, idempotencyKey}
-      }
       if (modes) modes.disabled = true
       if (workflow) {
         if (promptEl) promptEl.disabled = true
@@ -996,8 +1056,8 @@ export async function initOperatorLaunch(opts) {
       let outcome
       try {
         outcome = workflow
-          ? await submitWorkflow(client, repo, prompt, idempotencyKey, () => !isInitStale(abortController, myGeneration))
-          : await submitLaunch(client, {repo, prompt}, idempotencyKey)
+          ? await submitWorkflow(client, repo, prompt, workflowEntry.idempotencyKey, () => !isInitStale(abortController, myGeneration))
+          : await submitFormLaunch(client, {repo, prompt}, () => isInitStale(abortController, myGeneration))
       } catch {
         // Unexpected throw (e.g. mintIdempotencyKey or submitLaunch itself throws) —
         // set generic failure copy so the form is never stuck.
@@ -1029,17 +1089,8 @@ export async function initOperatorLaunch(opts) {
         }
       }
 
-      // A definitive answer ends the submission, so its key is released. An indeterminate failure and a
-      // 429 keep it. So does a launch that succeeded on a stale init: no card, stream or hash attaches
-      // for it, so the operator may click again, and the same repo and prompt then dedupes to the run
-      // that exists. The key is compared so a stale submit cannot release a newer submit's key.
       const isStale = isInitStale(abortController, myGeneration)
       if (workflowEntry) settleWorkflowKey(workflowId, workflowEntry, outcome, isStale)
-      const keepsKey =
-        outcome.kind === 'rate-limited' ||
-        (outcome.kind === 'failure' && outcome.indeterminate === true) ||
-        (outcome.kind === 'launched' && isStale)
-      if (!workflow && !keepsKey && _heldLaunch?.idempotencyKey === idempotencyKey) _heldLaunch = null
 
       // Guard: the lock is released above either way. If a reset or newer init superseded this one
       // while the launch was in flight, this page no longer owns the card, the stream, the hash or
@@ -1051,9 +1102,9 @@ export async function initOperatorLaunch(opts) {
           const accepted = outcome.kind === 'dispatched'
           if (accepted) {
             // This reset is not the operator's, so a held gateway key survives it.
-            const held = _heldLaunch
+            const held = _formLaunch
             launchForm.reset()
-            _heldLaunch = held
+            _formLaunch = held
           }
           launchForm.dispatchEvent(new CustomEvent('workflow-result', {
             detail: priorUncertain ? {repo, accepted, priorUncertain} : {repo, accepted},
@@ -1238,7 +1289,7 @@ export async function initOperatorLaunch(opts) {
           if (typeof onRunLaunched === 'function') {
             // Delegate stream attachment to the runtime seam (centralized ownership).
             // The runtime seam will close any prior stream and attach the new one.
-            onRunLaunched(runId, card)
+            onRunLaunched(runId, card, outcome.threadId)
           } else {
             // Legacy path: no runtime callback — attach stream directly and store handle.
             const statusEl = card.querySelector('[data-role="run-status"]')

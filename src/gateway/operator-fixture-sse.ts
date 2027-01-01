@@ -1093,7 +1093,7 @@ const QUESTION_SCENARIO_SPECS: Readonly<Record<QuestionScenarioName, QuestionSce
     holdOpen: true,
     noApproval: true,
     script: {openRequests: []},
-    build: runId => readyFrame(OPERATOR_CONTRACT_VERSION) + statusFrame(runId, 'queued', 'PENDING', QUESTION_STARTED_AT),
+    build: runId => readyFrame(OPERATOR_CONTRACT_VERSION) + statusFrame(runId, 'queued', 'PENDING', '2026-10-10T10:01:00Z'),
   },
 }
 

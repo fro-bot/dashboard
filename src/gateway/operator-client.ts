@@ -99,6 +99,7 @@ export interface RunApprovalSummary {
   readonly permission: string
   readonly command?: string
   readonly filepath?: string
+  readonly target?: string
 }
 
 /** Response shape for GET /operator/runs/:runId/approvals. */

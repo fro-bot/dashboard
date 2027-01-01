@@ -291,7 +291,7 @@ function parseSseRecord(record: string): SseParseResult | null {
       return {success: false, error: new Error('approval frame has invalid settled discriminator')}
     }
     if (candidate.settled === false) {
-      // Open variant: permission is required and must be non-empty; command and filepath are optional strings
+      // Open variant: permission is required and must be non-empty; command, filepath and target are optional strings
       if (typeof candidate.permission !== 'string' || candidate.permission.length === 0) {
         return {success: false, error: new Error('approval frame missing required fields')}
       }
@@ -301,6 +301,9 @@ function parseSseRecord(record: string): SseParseResult | null {
       if (candidate.filepath !== undefined && typeof candidate.filepath !== 'string') {
         return {success: false, error: new Error('approval frame missing required fields')}
       }
+      if (candidate.target !== undefined && typeof candidate.target !== 'string') {
+        return {success: false, error: new Error('approval frame missing required fields')}
+      }
       const data: OperatorApprovalFrame = {
         runId: candidate.runId,
         requestID: candidate.requestID,
@@ -308,6 +311,7 @@ function parseSseRecord(record: string): SseParseResult | null {
         settled: false,
         ...(candidate.command === undefined ? {} : {command: candidate.command}),
         ...(candidate.filepath === undefined ? {} : {filepath: candidate.filepath}),
+        ...(candidate.target === undefined ? {} : {target: candidate.target}),
       }
       return {success: true, frame: {type: 'approval', data}}
     } else {

@@ -117,6 +117,15 @@ export type {
 export type {RunsListResponse, RunSummary, RunSummaryStatus} from './run-summary.ts'
 export {parseRunsListResponse, parseRunSummary, parseRunSummaryList, RUN_INDEX_CAP, RUN_SUMMARY_STATUSES} from './run-summary.ts'
 export type {ReadyFrame, ResetFrameData, ResetReason, RunStreamFrame, StatusFrameData} from './sse-frames.ts'
+export {OPERATOR_DISCORD_UNAVAILABLE, OPERATOR_THREAD_CLOSED} from './threads.ts'
+export type {
+  OperatorLaunchRequest,
+  OperatorLaunchResponse,
+  OperatorThreadListResponse,
+  OperatorThreadMessage,
+  OperatorThreadMessagesResponse,
+  OperatorThreadSummary,
+} from './threads.ts'
 export {OPERATOR_CONTRACT_VERSION} from './version.ts'
 export type {OperatorWaitReason} from './wait-reason.ts'
 export {OPERATOR_WAIT_REASONS} from './wait-reason.ts'

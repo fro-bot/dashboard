@@ -32,7 +32,7 @@ import {formatRelativeTime, normalizeIsoTimestamp, runCardAriaLabel} from './ope
 // ---------------------------------------------------------------------------
 
 /** Contract version this client expects on the ready frame. */
-export const PINNED_CONTRACT_VERSION = '1.16.0'
+export const PINNED_CONTRACT_VERSION = '1.17.0'
 
 /** Base delay in milliseconds for exponential backoff. */
 export const RETRY_BASE_MS = 1000
@@ -953,7 +953,7 @@ export function parseSseFrame(record) {
       return {success: false, error: 'approval frame has invalid settled discriminator'}
     }
     if (parsed.settled === false) {
-      // Open variant: permission is required and must be non-empty; command and filepath are optional strings
+      // Open variant: permission is required and must be non-empty; command, filepath and target are optional strings
       if (typeof parsed.permission !== 'string' || parsed.permission.length === 0) {
         return {success: false, error: 'approval frame missing required fields'}
       }
@@ -963,6 +963,9 @@ export function parseSseFrame(record) {
       if (parsed.filepath !== undefined && typeof parsed.filepath !== 'string') {
         return {success: false, error: 'approval frame missing required fields'}
       }
+      if (parsed.target !== undefined && typeof parsed.target !== 'string') {
+        return {success: false, error: 'approval frame missing required fields'}
+      }
       const data = {
         runId: parsed.runId,
         requestID: parsed.requestID,
@@ -970,6 +973,7 @@ export function parseSseFrame(record) {
         settled: false,
         ...(parsed.command === undefined ? {} : {command: parsed.command}),
         ...(parsed.filepath === undefined ? {} : {filepath: parsed.filepath}),
+        ...(parsed.target === undefined ? {} : {target: parsed.target}),
       }
       return {success: true, frame: {type: 'approval', data}}
     } else {
@@ -1478,6 +1482,7 @@ export function nextStreamState(current, event) {
           settled: false,
           ...(event.data.command === undefined ? {} : {command: event.data.command}),
           ...(event.data.filepath === undefined ? {} : {filepath: event.data.filepath}),
+          ...(event.data.target === undefined ? {} : {target: event.data.target}),
         }
         const nextOpenPrompts = Object.assign(Object.create(null), prevOpenPrompts, {[requestID]: promptData})
         const updatedEntry = {
@@ -1795,6 +1800,7 @@ export function nextStreamState(current, event) {
           settled: false,
           ...(prompt.command === undefined ? {} : {command: prompt.command}),
           ...(prompt.filepath === undefined ? {} : {filepath: prompt.filepath}),
+          ...(prompt.target === undefined ? {} : {target: prompt.target}),
         }
         nextOpenPrompts = Object.assign(Object.create(null), nextOpenPrompts, {[requestID]: promptData})
       }
@@ -2075,7 +2081,7 @@ export function hasOpenApprovals(runEntry) {
 /**
  * Returns the list of open (non-tombstoned) approval prompts for a run entry,
  * in insertion order. Each element is an open ApprovalFrameData object with
- * `{runId, requestID, permission, settled:false, command?, filepath?}`.
+ * `{runId, requestID, permission, settled:false, command?, filepath?, target?}`.
  *
  * Returns an empty array when there are no open prompts.
  *
@@ -2290,6 +2296,7 @@ export function buildApprovalClient(opts) {
    * Returns:
    *   {success: true, data: {state}}  — decision accepted; state is the gateway's response
    *   {success: false, error: {kind: 'http', status: 404}}  — denial-class (uniform not-found)
+   *   {success: false, error: {kind: 'reject-only'}}  — 409: the request can only be rejected
    *   {success: false, error: {kind: 'network'}}  — transport failure (retryable)
    *   {success: false, error: {kind: 'http', status: N}}  — other HTTP error
    *
@@ -2350,6 +2357,11 @@ export function buildApprovalClient(opts) {
         return {success: false, error: {kind: 'network'}}
       }
       return {success: true, data: {state: data.state}}
+    }
+
+    if (res.status === 409) {
+      const body = await res.json().catch(() => null)
+      if (body?.error === 'reject only') return {success: false, error: {kind: 'reject-only'}}
     }
 
     return {success: false, error: {kind: 'http', status: res.status}}
@@ -2861,15 +2873,18 @@ export function buildCancelClient(opts) {
  *   'cant-approve'      — denial-class 404: generic no-access copy, controls gone
  *   'transport-failure' — transport error: "try again" state, controls re-enabled
  *   'already-settled'   — already_claimed/unavailable: inline settled copy
+ *   'reject-only'       — the gateway refused an approve: only reject is offered
  */
 
 export function renderApprovalPrompt(prompt, runId, approvalClient, _onSettle) {
-  const {requestID, permission, command, filepath} = prompt
+  const {requestID, permission, command, filepath, target} = prompt
+  // Set once the gateway refuses an approve: this request can then only be rejected.
+  let rejectOnly = false
 
   // Determine if this is an edit-class prompt (filepath-based, contents not previewed)
   const isEditClass = permission === 'edit' || permission === 'external_directory'
 
-  // Safe permission label — never the raw token
+  // A wildcard target alone tells the operator nothing about an MCP tool.
   const permLabel = (() => {
     switch (permission) {
       case 'shell': return 'Shell command'
@@ -2878,7 +2893,7 @@ export function renderApprovalPrompt(prompt, runId, approvalClient, _onSettle) {
       case 'network': return 'Network access'
       case 'read': return 'File read'
       case 'write': return 'File write'
-      default: return 'Tool action'
+      default: return `Tool action: ${permission}`
     }
   })()
 
@@ -2902,12 +2917,13 @@ export function renderApprovalPrompt(prompt, runId, approvalClient, _onSettle) {
   el.append(permEl)
 
   // Gated action — strictly inert textContent, never innerHTML
-  if (command !== undefined || filepath !== undefined) {
+  const action = command ?? filepath ?? target
+  if (action !== undefined) {
     const actionEl = document.createElement('pre')
     actionEl.className = 'approval-prompt-action'
     actionEl.setAttribute('aria-label', 'Requested action (read-only)')
     // textContent only — never innerHTML. This is the injection-safety guarantee.
-    actionEl.textContent = command === undefined ? (filepath ?? '') : command
+    actionEl.textContent = action
     el.append(actionEl)
   }
 
@@ -3037,7 +3053,13 @@ export function renderApprovalPrompt(prompt, runId, approvalClient, _onSettle) {
       }
     } else {
       const {error} = result
-      if (error.kind === 'http' && error.status === 404) {
+      if (error.kind === 'reject-only') {
+        rejectOnly = true
+        promptState = 'reject-only'
+        updateStateAttr()
+        renderControls()
+        statusEl.textContent = 'This request is too long to show in full, so it can only be rejected.'
+      } else if (error.kind === 'http' && error.status === 404) {
         setCantApprove()
       } else if (error.kind === 'http' && (error.status === 400 || error.status === 401 || error.status === 403)) {
         setSessionFailure()
@@ -3059,7 +3081,7 @@ export function renderApprovalPrompt(prompt, runId, approvalClient, _onSettle) {
     onceBtn.addEventListener('click', () => {
       handleDecision('once')
     })
-    controlsEl.append(onceBtn)
+    if (!rejectOnly) controlsEl.append(onceBtn)
 
     const alwaysBtn = document.createElement('button')
     alwaysBtn.type = 'button'
@@ -3097,7 +3119,7 @@ export function renderApprovalPrompt(prompt, runId, approvalClient, _onSettle) {
       alwaysConfirmBtnsEl.textContent = ''
       alwaysConfirmBtnsEl.append(confirmBtn, cancelBtn)
     })
-    controlsEl.append(alwaysBtn)
+    if (!rejectOnly) controlsEl.append(alwaysBtn)
 
     const rejectBtn = document.createElement('button')
     rejectBtn.type = 'button'
@@ -3678,6 +3700,9 @@ function releaseReasonLine(reasonEl, {clearText}) {
   if (reasonEl.dataset) delete reasonEl.dataset.reasonOwner
 }
 
+// Radio groups share the document even across different stream containers.
+let nextQuestionRadioGroup = 0
+
 /**
  * Initialize the operator run stream for a given run ID.
  *
@@ -3801,7 +3826,6 @@ export function initOperatorStream(opts) {
   // Drafts remain in the page-scoped store and are never persisted outside memory.
   const renderedQuestionCards = new Map()
   const questionStatuses = new Map() // requestID → status
-  let nextQuestionRadioGroup = 0
   let questionAnnouncer = null
 
   function makeQuestionCard(request, initialStatus) {
@@ -4334,8 +4358,11 @@ export function initOperatorStream(opts) {
   function paintOutput(force, holdExpired = false) {
     if (!outputEl || aborted) return
     const runEntry = state.runs[runId]
-    const unavailable = runEntry?.outputUnavailable === true
-    const text = !unavailable && typeof runEntry?.outputText === 'string' ? runEntry.outputText : ''
+    // Keep a session's last paint through a reattach, without appending replay to it.
+    const snapshot = opts.outputSnapshot
+    if (snapshot && (runEntry?.outputText || runEntry?.outputFinal)) snapshot.text = runEntry.outputText ?? ''
+    const unavailable = runEntry?.outputUnavailable === true && !snapshot?.text
+    const text = unavailable ? '' : runEntry?.outputText || snapshot?.text || ''
     // A final frame and a terminal status settle the output: they are never throttled or deferred, and the
     // first of them after a render failure gets one retry.
     const settled = runEntry?.outputFinal === true || runEntry?.terminal === true
@@ -4346,7 +4373,7 @@ export function initOperatorStream(opts) {
     }
     let view = 'raw'
     if (unavailable) view = 'unavailable'
-    else if (outputRenderer !== undefined && outputViewPreference === 'rendered' && !renderFailed) view = 'rendered'
+    else if (outputRenderer !== undefined && (opts.renderOnly || outputViewPreference === 'rendered') && !renderFailed) view = 'rendered'
 
     if (paintedOutput !== null && paintedOutput.text === text && paintedOutput.unavailable === unavailable && paintedOutput.view === view) return
 
@@ -4579,7 +4606,7 @@ export function initOperatorStream(opts) {
         const effectiveStatus = getEffectiveStatus(runEntry)
         // Render label from local map, never the raw wire string into textContent
         const label = STATUS_LABELS[effectiveStatus] ?? ''
-        statusEl.textContent = label
+        if (statusEl.textContent !== label) statusEl.textContent = label
         // Update status class for styling — use allowlisted status value (no whitespace)
         statusEl.className = statusEl.className.replaceAll(/\bstatus-\S+/g, '')
         statusEl.classList.add(`status-${effectiveStatus.replaceAll('_', '-')}`)
@@ -4863,14 +4890,24 @@ export function initOperatorStream(opts) {
 
   function dispatch(event) {
     const prevConnection = state.connection
+    const wasActive = opts.onInactive && getConnectionStatus() === 'active'
     const wasTerminal = state.runs[runId]?.terminal === true
     state = nextStreamState(state, event)
     const startedAt = normalizeIsoTimestamp(state.runs[runId]?.startedAt)
-    if (startedAt !== undefined) latestStartedAt = startedAt
+    if (startedAt !== undefined && startedAt !== latestStartedAt) {
+      latestStartedAt = startedAt
+      if (!aborted) opts.onStarted?.(startedAt)
+    }
     syncQuestionStatuses()
     updateDOM()
     // The run's first terminal entry is the only moment worth recording: a terminal run never changes.
     if (!wasTerminal) recordFinishedRun()
+    const entry = state.runs[runId]
+    if (!aborted && !wasTerminal && entry?.terminal === true) {
+      opts.onTerminal?.(entry.status, entry.reasonLabel, entry.outputText ?? '')
+    } else if (wasActive && !aborted && getConnectionStatus() === 'inactive') {
+      opts.onInactive(entry?.outputText ?? '')
+    }
     // Trigger reconcile when the stream first goes live (or re-goes live after reconnect).
     // This is the one-shot GET on (re)connect.
     if (prevConnection !== 'live' && state.connection === 'live') {
@@ -4945,6 +4982,7 @@ export function initOperatorStream(opts) {
         permission: approval.permission,
         ...(typeof approval.command === 'string' ? {command: approval.command} : {}),
         ...(typeof approval.filepath === 'string' ? {filepath: approval.filepath} : {}),
+        ...(typeof approval.target === 'string' ? {target: approval.target} : {}),
       })
     }
 
@@ -5391,6 +5429,7 @@ export function initOperatorStream(opts) {
         if (!contentType.startsWith('text/event-stream')) {
           clearFirstFrameTimer()
           dispatch({type: 'network-error'})
+          scheduleReconnect()
           return
         }
         if (!response.body) {
@@ -5535,6 +5574,16 @@ export function initOperatorStream(opts) {
   // Return a handle to allow external abort (e.g. page unload)
   return {
     getConnectionStatus,
+    updateSummaryStatus(status) {
+      if (!TERMINAL_STATUSES.has(status) || getConnectionStatus() !== 'active') return
+      // The list can win the race with the final output. Only a missing snapshot
+      // makes the summary authoritative; replay that reset if it arrived first.
+      state = {...state, summaryStatus: status}
+      if (state.snapshotMissing?.[runId] === true) {
+        dispatch({type: 'reset', data: {runId, reason: 'no-snapshot'}})
+        abortController?.abort()
+      }
+    },
     decideQuestion,
     checkQuestions,
     getQuestions,

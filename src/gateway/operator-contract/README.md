@@ -16,6 +16,10 @@ inlined boundary types for RunPhase/Surface/RunState).
 - `run-status.ts`, `approval.ts`, `identity.ts`, `parse.ts`, `redaction.ts`,
   `responses.ts`, `version.ts` — vendored from the operator-contract barrel
   (packages/gateway/src/operator-contract/).
+- `threads.ts` — vendored from the operator-contract barrel, whole, with one comment reworded so no version
+  literal remains. It has no parsers, upstream or here. The page's client is `web/src/operator/threads.ts`, which
+  keeps its own copy of the read shapes (`web/` cannot import `src/`) and parses them;
+  `test/operator-threads-contract.test.ts` fails the type check when the two differ.
 - `launch-prompt.ts` — vendored from the operator-contract barrel, wire constants and the rejection
   reason type only: `OPERATOR_LAUNCH_PROMPT_MAX_LENGTH`, `OPERATOR_LAUNCH_PROMPT_TOO_LONG` and
   `OperatorLaunchPromptRejectionReason`. Upstream's projection helper and storage key are gateway-side
@@ -83,11 +87,12 @@ inlined boundary types for RunPhase/Surface/RunState).
   parser's private allowlist is built from it (it was a hand-listed `Set`). A compile-time check
   (`RunSummaryStatusesAreExact`) fails the type check if the list and `RunSummaryStatus` differ
   in either direction. The union itself is left as upstream has it, so this needs no upstream
-  coordination to keep working. The summary carries two further optional fields, which the parser
+  coordination to keep working. The summary carries three further optional fields, which the parser
   copies into its closed result under fixed rules. A malformed or misplaced value is omitted and the
   summary stays valid; neither field can reject it:
   - `providerFailureReason` is kept only when it is a known wire value, the status is `failed` and
     `failureKind` is `session-error`.
+  - `threadId` is kept only when it is a string of 1 to 20 digits.
   - `prompt` is kept only when it is a string, is not empty after `trim()`, and has a raw `.length`
     of at most `OPERATOR_LAUNCH_PROMPT_MAX_LENGTH`.
 

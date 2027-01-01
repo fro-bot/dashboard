@@ -310,6 +310,7 @@ export interface ApprovalFrameDataOpen {
   readonly permission: string
   readonly command?: string
   readonly filepath?: string
+  readonly target?: string
   readonly settled: false
 }
 
@@ -531,6 +532,7 @@ export interface ApprovalReconcileEvent {
     readonly permission: string
     readonly command?: string
     readonly filepath?: string
+    readonly target?: string
   }[]
 }
 
@@ -857,6 +859,8 @@ export interface StreamHandle {
   close: () => void
   /** Whether the stream still serves its card. Read-only; see StreamConnectionStatus. */
   getConnectionStatus: () => StreamConnectionStatus
+  /** A refreshed terminal summary can settle a no-snapshot reset, never a healthy stream. */
+  updateSummaryStatus: (status: RunSummaryStatus) => void
   /**
    * Submit a decision for one open request. Sends nothing (returns the current status) while the request
    * is in flight, being checked or claimed elsewhere, or once the run's questions are known unanswerable.
@@ -903,7 +907,7 @@ export interface ApprovalClient {
     idempotencyKey: string,
   ) => Promise<{success: boolean; data?: {state: string}; error?: {kind: string; status?: number}}>
   readonly listRunApprovals: (runId: string) => Promise<
-    | {success: true; data: {approvals: readonly {requestID: string; permission: string; command?: string; filepath?: string}[]}}
+    | {success: true; data: {approvals: readonly {requestID: string; permission: string; command?: string; filepath?: string; target?: string}[]}}
     | {success: false; error: {kind: 'http'; status: number}}
     | {success: false; error: {kind: 'network'}}
     | {success: false; error: {kind: 'protocol'}}
@@ -911,6 +915,13 @@ export interface ApprovalClient {
 }
 
 export interface InitOptions {
+  /** Last visible answer for this run only. Never seeds the replay reducer. */
+  readonly outputSnapshot?: {text: string}
+  readonly onStarted?: (startedAt: string) => void
+  readonly renderOnly?: boolean
+  readonly onTerminal?: (status: string, reason: string | undefined, output: string) => void
+  /** No terminal frame and no further reconnects. Not called for a caller's close(). */
+  readonly onInactive?: (output: string) => void
   readonly runId: string
   readonly statusEl: Element | null
   readonly noticeEl: Element | null

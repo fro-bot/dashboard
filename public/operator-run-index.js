@@ -251,10 +251,14 @@ export function parseRunSummaryItem(input) {
 
   const prompt = isKeptLaunchPrompt(candidate.prompt) ? candidate.prompt : undefined
 
+  const threadId =
+    typeof candidate.threadId === 'string' && /^\d{1,20}$/.test(candidate.threadId) ? candidate.threadId : undefined
+
   // Closed DTO — copy only declared fields; never spread input.
   const summary = {
     runId: candidate.runId,
     repo: candidate.repo,
+    ...(threadId === undefined ? {} : {threadId}),
     status: candidate.status,
     createdAt: candidate.createdAt,
     ...('updatedAt' in candidate ? {updatedAt: candidate.updatedAt} : {}),
@@ -314,6 +318,7 @@ export function buildRunSafeView(summary) {
   return {
     runId: summary.runId,
     repo: summary.repo,
+    ...(summary.threadId === undefined ? {} : {threadId: summary.threadId}),
     status: summary.status,
     statusLabel,
     createdAt: summary.createdAt,
@@ -606,7 +611,13 @@ export async function initOperatorRunIndex(opts) {
 function reportListApplied(onListApplied, views) {
   if (typeof onListApplied !== 'function') return
   try {
-    onListApplied(views.map(view => view.runId))
+    const ids = views.map(view => view.runId)
+    // Only thread-bearing rows add context. A policy outage still reports
+    // exactly the empty ID list, never any of the protected cards' data.
+    const sessions = views.filter(view => view.threadId !== undefined)
+      .map(({repo, threadId, runId, status, createdAt}) => ({repo, threadId, runId, status, createdAt}))
+    if (sessions.length === 0) onListApplied(ids)
+    else onListApplied(ids, sessions)
   } catch {
     // Nothing here is logged: errors can carry run data.
   }
@@ -1456,6 +1467,13 @@ function expandCardForRestore(runId, onExpand) {
   _expandedRunId = runId
 
   onExpand(runId, card)
+}
+
+/** Release the accordion's stream before Sessions takes over the live controls. */
+export function collapseExpandedRun() {
+  if (_expandedRunId === null || typeof _onSelectRun !== 'function') return
+  const card = document.querySelector(`[data-run-id="${CSS.escape(_expandedRunId)}"]`)
+  if (card?.dataset.expanded === 'true') toggleCardExpansion(card, _expandedRunId, _onSelectRun)
 }
 
 /** Hide a card's per-card substructure regions. Only the stream shows one. */

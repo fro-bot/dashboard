@@ -1325,6 +1325,15 @@ describe('parseSseChunk — approval frame (open variant)', () => {
     }
   })
 
+  it('keeps an open approval frame target, and rejects one that is not a string', () => {
+    const frame = (target: unknown) => {
+      const payload = {runId: 'run-001', requestID: 'req-001', permission: 'webfetch', target, settled: false}
+      return parseSseChunk(`event: approval\ndata: ${JSON.stringify(payload)}\n\n`)[0]
+    }
+    expect(frame('https://example.com/a')).toMatchObject({success: true, frame: {data: {target: 'https://example.com/a'}}})
+    expect(frame(7)?.success).toBe(false)
+  })
+
   it('parses an open approval frame with neither command nor filepath', () => {
     const payload = {
       runId: 'run-001',

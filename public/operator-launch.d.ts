@@ -10,8 +10,15 @@
 // ---------------------------------------------------------------------------
 
 export type LaunchOutcome =
-  | {readonly kind: 'launched'; readonly runId: string}
+  /** `runId` may be a run that already exists: a launch into a waiting turn joins it. Follow it. */
+  | {readonly kind: 'launched'; readonly runId: string; readonly threadId?: string}
+  /** Unknown repository, or unknown thread when one was named. The gateway does not say which. */
   | {readonly kind: 'not-found'}
+  | {readonly kind: 'thread-closed'}
+  /** Discord cannot be reached: offer to try again. */
+  | {readonly kind: 'discord-unavailable'}
+  /** At capacity or shutting down: the gateway answers both alike. */
+  | {readonly kind: 'unavailable'}
   | {readonly kind: 'rate-limited'}
   | {readonly kind: 'prompt-too-long'}
   | {readonly kind: 'prompt-required'}
@@ -41,10 +48,11 @@ export interface LaunchClient {
   readonly launchRun: (req: {
     readonly repo: string
     readonly prompt: string
+    readonly threadId?: string
     readonly csrfToken: string
     readonly idempotencyKey: string
   }) => Promise<
-    | {readonly success: true; readonly data: {readonly runId: string}}
+    | {readonly success: true; readonly data: {readonly runId: string; readonly threadId?: string}}
     | {readonly success: false; readonly error: {readonly kind: string; readonly status?: number; readonly message?: string; readonly reason?: string; readonly code?: string}}
   >
 }
@@ -87,8 +95,18 @@ export declare function mintIdempotencyKey(): string
  */
 export declare function submitLaunch(
   client: LaunchClient,
-  params: {readonly repo: string; readonly prompt: string},
+  params: {readonly repo: string; readonly prompt: string; readonly threadId?: string},
   idempotencyKey: string,
+): Promise<LaunchOutcome>
+
+/**
+ * `submitLaunch` under the held idempotency key: the same repo, thread and prompt reuse the key until the
+ * gateway gives a definitive answer. `isStale` keeps the key of an accepted launch nothing will show.
+ */
+export declare function submitHeldLaunch(
+  client: LaunchClient,
+  params: {readonly repo: string; readonly prompt: string; readonly threadId?: string},
+  isStale?: () => boolean,
 ): Promise<LaunchOutcome>
 
 /**
@@ -116,6 +134,7 @@ export declare function streamModuleSpecifier(): string
  * dev-mode launches.
  */
 export declare function buildLaunchClient(opts?: {
+  readonly onSignedOut?: () => void
   readonly endpointBase?: string
   /** Called at submit time to get the current scenario; not frozen at init. */
   readonly getScenario?: () => string
@@ -153,7 +172,7 @@ export declare function initOperatorLaunch(opts?: {
   /** Called at submit time to get the current scenario; not frozen at init. */
   readonly getScenario?: () => string
   readonly fixtureSessionId?: string
-  readonly onRunLaunched?: (runId: string, card: HTMLElement) => void
+  readonly onRunLaunched?: (runId: string, card: HTMLElement, threadId?: string) => void
 }): Promise<void>
 
 /**
